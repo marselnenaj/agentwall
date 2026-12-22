@@ -1,0 +1,66 @@
+# Hardened, zero-build Docker Compose deployment for AgentWall.
+# Binds strictly to host loopback (127.0.0.1:8899), runs as non-root UID 65532,
+# mounts the filesystem read-only, drops ALL capabilities, and bounds RAM/CPU/PIDs.
+#
+# Note on volume permissions: pre-create a host state dir owned by 65532:65532
+# (e.g. `mkdir -p ./state && sudo chown 65532:65532 ./state && chmod 700 ./state`)
+# or mount it via AGENTWALL_STATE_DIR.
+
+services:
+  agentwall:
+    image: python:3.12-alpine
+    container_name: agentwall
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.5
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    working_dir: /opt/agentwall
+    command:
+      - python3
+      - -m
+      - agentwall.daemon
+      - --host
+      - 0.0.0.0
+      - --allow-non-loopback
+      - --port
+      - "8899"
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      AGENTWALL_DB_PATH: /var/lib/agentwall/agentwall.db
+      AGENTWALL_AUDIT_LOG: /var/lib/agentwall/audit.jsonl
+      AGENTWALL_INTERNAL_TOKEN: "${AGENTWALL_INTERNAL_TOKEN:?Set AGENTWALL_INTERNAL_TOKEN in your .env}"
+      AGENTWALL_HMAC_SECRET: "${AGENTWALL_HMAC_SECRET:?Set AGENTWALL_HMAC_SECRET in your .env}"
+      AGENTWALL_CANARY_PREFIX: "${AGENTWALL_CANARY_PREFIX:-ak_live_}"
+      AGENTWALL_CANARY_SECONDARY_PREFIX: "${AGENTWALL_CANARY_SECONDARY_PREFIX:-sk_live_}"
+      AGENTWALL_LURE_PREFIX: "${AGENTWALL_LURE_PREFIX:-/_ops/v2/}"
+      AGENTWALL_THRESHOLD_JITTER: "${AGENTWALL_THRESHOLD_JITTER:-3}"
+      AGENTWALL_TRAP_REQUIRE_TOKEN: "${AGENTWALL_TRAP_REQUIRE_TOKEN:-1}"
+      AGENTWALL_NTFY_URL: "${AGENTWALL_NTFY_URL:-}"
+      AGENTWALL_WEBHOOK_URL: "${AGENTWALL_WEBHOOK_URL:-}"
+      AGENTWALL_CF_API_TOKEN: "${AGENTWALL_CF_API_TOKEN:-}"
+      AGENTWALL_CF_ACCOUNT_ID: "${AGENTWALL_CF_ACCOUNT_ID:-}"
+      AGENTWALL_CF_LIST_ID: "${AGENTWALL_CF_LIST_ID:-}"
+    ports:
+      # Exposed ONLY on host loopback
+      - "127.0.0.1:8899:8899"
+    volumes:
+      - ..:/opt/agentwall:ro
+      - ${AGENTWALL_STATE_DIR:-./state}:/var/lib/agentwall
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8899/health', timeout=2)"
+      interval: 30s
+      timeout: 3s
+      retries: 3

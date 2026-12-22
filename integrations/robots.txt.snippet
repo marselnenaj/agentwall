@@ -1,0 +1,23 @@
+# Merge into your /robots.txt to protect benign search & AI crawlers
+# (Googlebot, Bingbot, GPTBot, OAI-SearchBot, PerplexityBot) from ever
+# requesting dead recon canary paths.
+# Note: Do NOT list your custom secret AGENTWALL_LURE_PREFIX in robots.txt!
+# No benign crawler can ever discover a secret lure URL unless it first violated
+# Disallow on /.env or /.git/config and parsed the decoy body.
+
+User-agent: *
+Disallow: /.env
+Disallow: /.env.local
+Disallow: /.env.production
+Disallow: /.git/
+Disallow: /.aws/
+Disallow: /actuator/
+Disallow: /api/debug/
+Disallow: /admin/backup.sql
+Disallow: /backup.sql
+Disallow: /db.sql
+Disallow: /swagger-internal.json
+Disallow: /wp-login.php
+Disallow: /xmlrpc.php
+Disallow: /phpinfo.php
+Disallow: /server-status

@@ -1,0 +1,64 @@
+[Unit]
+Description=AgentWall Defensive Firewall, Honeytoken Engine & Passive Tarpit
+Documentation=https://github.com/marselnenaj/agentwall
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentwall
+Group=agentwall
+WorkingDirectory=/opt/agentwall
+EnvironmentFile=-/etc/agentwall/agentwall.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=AGENTWALL_HOST=127.0.0.1
+Environment=AGENTWALL_PORT=8899
+Environment=AGENTWALL_DB_PATH=/var/lib/agentwall/agentwall.db
+ExecStart=/usr/bin/python3 -m agentwall.daemon
+Restart=on-failure
+RestartSec=3s
+
+# Filesystem & State Isolation
+StateDirectory=agentwall
+StateDirectoryMode=0700
+ConfigurationDirectory=agentwall
+ConfigurationDirectoryMode=0750
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# Privilege & Syscall Hardening (targets <= 1.5 OK on systemd-analyze security)
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @clock @module @raw-io @debug @obsolete @cpu-emulation
+
+# Network Isolation: loopback-only by default.
+# If you configure HTTPS outbound webhooks (AGENTWALL_NTFY_URL, AGENTWALL_WEBHOOK_URL,
+# or Cloudflare IP list sync), add the required destination IP ranges to IPAddressAllow=
+# or use AGENTWALL_NTFY_EXEC with a dedicated egress helper.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

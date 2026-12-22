@@ -1,0 +1,62 @@
+# AgentWall Traefik v3 / Coolify / Dokploy dynamic configuration snippet
+#
+# Place in your Traefik dynamic config directory (e.g. /etc/traefik/dynamic/agentwall.yml)
+# and attach the `agentwall-check@file` middleware to your app routers.
+#
+# Notes:
+# - Replace `REPLACE_WITH_AGENTWALL_INTERNAL_TOKEN` with AGENTWALL_INTERNAL_TOKEN
+#   from /etc/agentwall/agentwall.env.
+# - Replace `/_ops/v2` with your unique AGENTWALL_LURE_PREFIX.
+# - If Traefik runs inside Docker while AgentWall runs on host loopback, bind AgentWall
+#   to the Docker bridge gateway or run both inside the same internal Docker network
+#   (never expose port 8899 publicly).
+
+http:
+  middlewares:
+    agentwall-check:
+      forwardAuth:
+        address: "http://127.0.0.1:8899/internal/check"
+        trustForwardHeader: true
+        authRequestHeaders:
+          - "Authorization"
+          - "X-API-Key"
+          - "X-Auth-Token"
+          - "Cookie"
+          - "CF-Connecting-IP"
+          - "X-Real-IP"
+          - "X-Forwarded-For"
+          - "X-Forwarded-Uri"
+          - "X-Forwarded-Method"
+        # Inject internal token via a companion headers middleware or reverse proxy;
+        # when using Traefik alone on loopback, either set AGENTWALL_CHECK_ALLOW_UNAUTH=1
+        # (strictly loopback-only) or pass the token in a custom request header plugin.
+
+    agentwall-trap-prefix:
+      addPrefix:
+        prefix: "/trap"
+
+    agentwall-trap-headers:
+      headers:
+        customRequestHeaders:
+          X-AgentWall-Token: "REPLACE_WITH_AGENTWALL_INTERNAL_TOKEN"
+
+  routers:
+    agentwall-canaries:
+      # High priority so dead recon paths & custom lure path hit AgentWall before your app
+      priority: 1000
+      rule: >-
+        Path(`/.env`, `/.env.local`, `/.env.production`, `/.git/config`, `/.git/HEAD`,
+        `/.aws/credentials`, `/actuator/env`, `/actuator/heapdump`, `/api/debug/config`,
+        `/admin/backup.sql`, `/backup.sql`, `/db.sql`, `/swagger-internal.json`,
+        `/wp-login.php`, `/xmlrpc.php`, `/phpinfo.php`, `/server-status`)
+        || PathPrefix(`/_ops/v2`)
+      middlewares:
+        - agentwall-trap-headers
+        - agentwall-trap-prefix
+      service: agentwall-daemon
+
+  services:
+    agentwall-daemon:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:8899"

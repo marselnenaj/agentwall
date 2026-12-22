@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Run Python daemon, sentinel & ASGI integration tests
+        run: python3 -W error -m unittest discover -s tests -v
+
+      - name: Run Node.js client & Cloudflare Worker tests
+        run: node --test tests/test_node_client.mjs tests/test_cloudflare_worker.mjs
+
+      - name: Run Go middleware tests
+        run: (cd integrations/go && go test -v ./...)
+
+      - name: Validate shell scripts (bash -n)
+        run: bash -n cli/*.sh deploy/*.sh
+
+      - name: Dry-run systemd installer
+        run: DRY_RUN=1 bash deploy/install.sh
+
+      - name: Verify auditd rule generator
+        run: bash deploy/auditd-web-uids.rules.sh --uids 33,1001 | grep -q "euid=33"
+
+      - name: Secret-leak check
+        run: |
+          if grep -rnE '(sk_live_[0-9a-zA-Z]{16,}|ghp_[0-9a-zA-Z]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)' \
+            --exclude-dir=.git .; then
+            echo "Potential secret detected in repository!"
+            exit 1
+          fi
+          echo "No leaked secrets found."

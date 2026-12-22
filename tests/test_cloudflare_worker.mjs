@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import worker, {
+  mintStealthHoneytoken,
+  normalizeMatchPath,
+  verifyStealthHoneytoken,
+} from "../integrations/cloudflare-worker/worker.mjs";
+
+function makeMockKV() {
+  const store = new Map();
+  return {
+    store,
+    async get(k) {
+      return store.get(k) ?? null;
+    },
+    async put(k, v) {
+      store.set(k, v);
+    },
+  };
+}
+
+describe("AgentWall Cloudflare Worker (zero-VPS edge edition)", () => {
+  const secret = "cf-worker-test-hmac-secret-32-bytes!!";
+  const prefix = "ak_live_";
+  const lurePrefix = "/_ops/v2/s-edge/";
+
+  it("mints & verifies stealth HMAC tokens with 0% FP on real keys and normalizes path bypasses", async () => {
+    const tok = await mintStealthHoneytoken(secret, "198.51.100.50", prefix);
+    assert.equal(tok.includes("canary"), false);
+    assert.equal(await verifyStealthHoneytoken(secret, tok, prefix), true);
+
+    const realKey = "ak_live_" + "deadbeef".repeat(4);
+    assert.equal(await verifyStealthHoneytoken(secret, realKey, prefix), false);
+
+    assert.equal(normalizeMatchPath("//.ENV"), "/.env");
+    assert.equal(normalizeMatchPath("/%2eenv"), "/.env");
+  });
+
+  it("serves stealth decoys, bans honeytoken reuse in KV, and serves unsolvable puzzles on lure", async () => {
+    const kv = makeMockKV();
+    const env = {
+      AGENTWALL_HMAC_SECRET: secret,
+      AGENTWALL_CANARY_PREFIX: prefix,
+      AGENTWALL_LURE_PREFIX: lurePrefix,
+      AGENTWALL_BANS: kv,
+    };
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+
+    // 1. /.env decoy returns realistic stealth key with zero "canary" word
+    const rEnv = await worker.fetch(
+      new Request("https://app.example.com//.ENV", {
+        headers: { "cf-connecting-ip": "198.51.100.55" },
+      }),
+      env,
+      ctx
+    );
+    assert.equal(rEnv.status, 200);
+    assert.equal(rEnv.headers.get("x-robots-tag"), "noindex, nofollow");
+    const envText = await rEnv.text();
+    assert.equal(envText.toLowerCase().includes("canary"), false);
+    const match = envText.match(/ak_live_[0-9a-f]{32}/);
+    assert.ok(match);
+
+    // 2. Reusing minted honeytoken returns instant 403 and persists KV edge ban
+    const rReuse = await worker.fetch(
+      new Request("https://app.example.com/api/v1/users", {
+        headers: {
+          "cf-connecting-ip": "198.51.100.55",
+          authorization: `Bearer ${match[0]}`,
+        },
+      }),
+      env,
+      ctx
+    );
+    assert.equal(rReuse.status, 403);
+    await Promise.all(pending);
+    assert.equal(kv.store.get("ban:198.51.100.55"), "honeytoken_reuse");
+
+    // 3. Subsequent normal request from banned IP gets 403 straight from KV
+    const rBanned = await worker.fetch(
+      new Request("https://app.example.com/pricing", {
+        headers: { "cf-connecting-ip": "198.51.100.55" },
+      }),
+      env,
+      ctx
+    );
+    assert.equal(rBanned.status, 403);
+
+    // 4. Following lure export URL returns unsolvable 64-bit PoW gate (428)
+    const rPow = await worker.fetch(
+      new Request(`https://app.example.com${lurePrefix}export?ref=1234`, {
+        headers: { "cf-connecting-ip": "203.0.113.70" },
+      }),
+      env,
+      ctx
+    );
+    assert.equal(rPow.status, 428);
+    const powDoc = await rPow.json();
+    assert.equal(powDoc.difficulty_bits, 64);
+    assert.equal(powDoc.required_prefix, "0000000000000000");
+
+    // 5. Following lure verify URL returns unsolvable stage 2/3 auth challenge (401)
+    const rAuth = await worker.fetch(
+      new Request(`https://app.example.com${lurePrefix}verify?step=2`, {
+        headers: { "cf-connecting-ip": "203.0.113.71" },
+      }),
+      env,
+      ctx
+    );
+    assert.equal(rAuth.status, 401);
+    const authDoc = await rAuth.json();
+    assert.equal(authDoc.stage, "2/3");
+  });
+});

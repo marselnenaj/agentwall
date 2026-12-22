@@ -1,0 +1,41 @@
+[Unit]
+Description=AgentWall Host Runtime Sentinel (public socket & reverse-shell egress detector)
+Documentation=https://github.com/marselnenaj/agentwall
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/agentwall
+EnvironmentFile=-/etc/agentwall/agentwall.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=AGENTWALL_SENTINEL_COOLDOWN_FILE=/var/lib/agentwall-sentinel/cooldowns.json
+ExecStart=/usr/bin/python3 -m agentwall.sentinel
+
+# Note: `ss -tulnpH` and `ss -tnpH` require CAP_NET_ADMIN / CAP_DAC_READ_SEARCH
+# to resolve socket-owning process names across all UIDs.
+StateDirectory=agentwall-sentinel
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @reboot @swap @clock @module @raw-io @obsolete @cpu-emulation
