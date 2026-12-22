@@ -1,7 +1,7 @@
 # AgentWall
 
 [![CI](https://github.com/marselnenaj/agentwall/actions/workflows/ci.yml/badge.svg)](https://github.com/marselnenaj/agentwall/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/marselnenaj/agentwall)](https://github.com/marselnenaj/agentwall/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/marselnenaj/agentwall)](https://github.com/marselnenaj/agentwall/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-16a34a.svg)](#)
 

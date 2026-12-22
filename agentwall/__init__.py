@@ -2,5 +2,5 @@
 behavioral & distributed anti-recon detector, passive LLM tarpit, and host sentinel.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __author__ = "Marsel Nenaj (@0xMarsel)"

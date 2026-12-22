@@ -16,7 +16,7 @@ AgentWall is strictly a **passive defensive security framework**. By design:
 
 | Version | Supported |
 | ------- | --------- |
-| 0.1.x   | Yes       |
+| 0.2.x   | Yes       |
 
 ## Reporting a Vulnerability
 
