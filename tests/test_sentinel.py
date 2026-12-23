@@ -24,20 +24,25 @@ tcp   LISTEN 0      4096   *:443                               *:*              
 tcp   LISTEN 0      128    0.0.0.0:5432                        0.0.0.0:*         users:(("postgres",pid=501,fd=8))
 tcp   LISTEN 0      128    [::]:6379                           [::]:*            users:(("redis-server",pid=811,fd=6))
 udp   UNCONN 0      0      0.0.0.0:9999                        0.0.0.0:*         users:(("nc",pid=999,fd=3))
+udp   UNCONN 0      0      0.0.0.0:41641                       0.0.0.0:*         users:(("tailscaled",pid=250,fd=11))
 udp   UNCONN 0      0      100.100.100.100:53                  0.0.0.0:*         users:(("tailscaled",pid=250,fd=12))
+tcp   LISTEN 0      128    [::]%tailscale0:22                  [::]:*            users:(("sshd",pid=303,fd=4))
+udp   UNCONN 0      0      [fe80::1a2b:3c4d:5e6f:7080]%enp6s0:546 [::]:*         users:(("systemd-network",pid=110,fd=9))
 """
 
 SAMPLE_EGRESS = f"""\
 ESTAB 0 0 10.0.0.5:48112               1.1.1.1:443                      users:(("node",pid=1001,fd=19))
-ESTAB 0 0 10.0.0.5:48114               93.184.216.34:80                 users:(("python3",pid=1002,fd=11))
+ESTAB 0 0 10.0.0.5:48113               10.0.0.20:5432                   users:(("node",pid=1001,fd=18))
+ESTAB 0 0 10.0.0.5:48114               93.184.216.34:80                 users:(("python3.12",pid=1002,fd=11))
 ESTAB 0 0 127.0.0.1:51234              127.0.0.1:5432                   users:(("node",pid=1001,fd=20))
 ESTAB 0 0 {_CGNAT_SRC}:51235             {_CGNAT_DST}:5432                  users:(("node",pid=1001,fd=21))
 ESTAB 0 0 [fd7a:115c:a1e0::1]:51236    [fd7a:115c:a1e0::2]:5432         users:(("python3",pid=1002,fd=15))
 ESTAB 0 0 203.0.113.10:443             198.51.100.8:55432               users:(("caddy",pid=700,fd=25))
 ESTAB 0 0 10.0.0.5:54321               198.51.100.99:4444               users:(("node",pid=1001,fd=29))
 ESTAB 0 0 10.0.0.5:54322               203.0.113.77:1337                users:(("postgres",pid=501,fd=31))
-ESTAB 0 0 [2001:db8::1]:54323          [2001:db8::9]:9001               users:(("python3",pid=1002,fd=33))
+ESTAB 0 0 [2001:db8::1]:54323          [2001:db8::9]:9001               users:(("python3.12",pid=1002,fd=33))
 ESTAB 0 0 10.0.0.5:54324               198.51.100.99:4444               users:(("backup-agent",pid=2000,fd=9))
+tcp   ESTAB 0 0 10.0.0.5:1234
 """
 
 
@@ -77,7 +82,7 @@ class TestSentinelParsers(unittest.TestCase):
             {
                 ("node", "198.51.100.99", 4444, 1001),
                 ("postgres", "203.0.113.77", 1337, 501),
-                ("python3", "2001:db8::9", 9001, 1002),
+                ("python3.12", "2001:db8::9", 9001, 1002),
             },
         )
 

@@ -2,9 +2,14 @@
 # Binds strictly to host loopback (127.0.0.1:8899), runs as non-root UID 65532,
 # mounts the filesystem read-only, drops ALL capabilities, and bounds RAM/CPU/PIDs.
 #
-# Note on volume permissions: pre-create a host state dir owned by 65532:65532
-# (e.g. `mkdir -p ./state && sudo chown 65532:65532 ./state && chmod 700 ./state`)
-# or mount it via AGENTWALL_STATE_DIR.
+# Setup:
+#   1. From the repo root, create state dir owned by 65532:65532:
+#        mkdir -p ./state && sudo chown 65532:65532 ./state && chmod 700 ./state
+#   2. Set AGENTWALL_INTERNAL_TOKEN, AGENTWALL_HMAC_SECRET, and a unique
+#      AGENTWALL_LURE_PREFIX (e.g. /_ops/v2/s-8f3a1c2d/) in your .env file.
+#   3. Dedicated bridge subnet (172.28.99.0/24) is explicitly added to
+#      AGENTWALL_TRUSTED_PROXY_CIDRS so host reverse proxies (Caddy/Nginx/Traefik)
+#      can pass X-AgentWall-Client-IP safely without being treated as untrusted peers.
 
 services:
   agentwall:
@@ -39,9 +44,11 @@ services:
       AGENTWALL_AUDIT_LOG: /var/lib/agentwall/audit.jsonl
       AGENTWALL_INTERNAL_TOKEN: "${AGENTWALL_INTERNAL_TOKEN:?Set AGENTWALL_INTERNAL_TOKEN in your .env}"
       AGENTWALL_HMAC_SECRET: "${AGENTWALL_HMAC_SECRET:?Set AGENTWALL_HMAC_SECRET in your .env}"
+      AGENTWALL_LURE_PREFIX: "${AGENTWALL_LURE_PREFIX:?Set a unique AGENTWALL_LURE_PREFIX e.g. /_ops/v2/s-9f2a1b/}"
+      AGENTWALL_TRUSTED_PROXY_CIDRS: "${AGENTWALL_TRUSTED_PROXY_CIDRS:-172.28.99.0/24}"
+      AGENTWALL_CLIENT_IP_HEADER: "${AGENTWALL_CLIENT_IP_HEADER:-x-agentwall-client-ip}"
       AGENTWALL_CANARY_PREFIX: "${AGENTWALL_CANARY_PREFIX:-ak_live_}"
       AGENTWALL_CANARY_SECONDARY_PREFIX: "${AGENTWALL_CANARY_SECONDARY_PREFIX:-sk_live_}"
-      AGENTWALL_LURE_PREFIX: "${AGENTWALL_LURE_PREFIX:-/_ops/v2/}"
       AGENTWALL_THRESHOLD_JITTER: "${AGENTWALL_THRESHOLD_JITTER:-3}"
       AGENTWALL_TRAP_REQUIRE_TOKEN: "${AGENTWALL_TRAP_REQUIRE_TOKEN:-1}"
       AGENTWALL_NTFY_URL: "${AGENTWALL_NTFY_URL:-}"
@@ -52,9 +59,11 @@ services:
     ports:
       # Exposed ONLY on host loopback
       - "127.0.0.1:8899:8899"
+    networks:
+      - agentwall_net
     volumes:
       - ..:/opt/agentwall:ro
-      - ${AGENTWALL_STATE_DIR:-./state}:/var/lib/agentwall
+      - ${AGENTWALL_STATE_DIR:-../state}:/var/lib/agentwall
     healthcheck:
       test:
         - CMD
@@ -64,3 +73,10 @@ services:
       interval: 30s
       timeout: 3s
       retries: 3
+
+networks:
+  agentwall_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.99.0/24

@@ -47,7 +47,7 @@ class TestPythonASGIMiddleware(unittest.IsolatedAsyncioTestCase):
 
     def test_loopback_ssrf_guard_and_ip_norm(self) -> None:
         self.assertEqual(validate_loopback_base_url("http://127.0.0.1:8899"), "http://127.0.0.1:8899")
-        for bad in ("http://169.254.169.254", "https://evil.example", "http://10.0.0.1:8899"):
+        for bad in ("http://169.254.169.254", "https://evil.example", "http://10.0.0.1:8899", "http://127.evil.com:8899"):
             with self.assertRaises(ValueError):
                 validate_loopback_base_url(bad)
         self.assertEqual(normalize_ip("::ffff:198.51.100.40"), "198.51.100.40")
@@ -114,8 +114,60 @@ class TestPythonASGIMiddleware(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent_ban[0]["status"], 403)
         self.assertEqual(app_calls, 1)
         self.assertTrue(mw.is_banned("198.51.100.21"))
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.15)
         self.assertIsNotNone(self.engine.is_banned("198.51.100.21"))
+
+        # 3. Reverse-proxy self-DoS immunity: honeytoken from 127.0.0.1 returns 403 WITHOUT banning 127.0.0.1!
+        sent_loop_trap: list[dict[str, Any]] = []
+        await mw(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/items",
+                "query_string": b"",
+                "headers": [(b"authorization", f"Bearer {minted}".encode("ascii"))],
+                "client": ("127.0.0.1", 54323),
+            },
+            None,
+            lambda m: sent_loop_trap.append(m) or asyncio.sleep(0),
+        )
+        self.assertEqual(sent_loop_trap[0]["status"], 403)
+        self.assertFalse(mw.is_banned("127.0.0.1"))
+
+        # 4. Round 4 L-1 & M-1: 0.0.0.0/8 & :: are protected, and cross-site 4xx lure/exploit does NOT ban victim!
+        from agentwall_middleware import is_protected_ip
+        for prot in ("0.0.0.0", "0.1.2.3", "::", "::ffff:0.0.0.0"):
+            self.assertTrue(is_protected_ip(prot))
+
+        async def app_404(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            await send({"type": "http.response.start", "status": 404, "headers": []})
+            await send({"type": "http.response.body", "body": b"not found"})
+
+        mw_404 = AgentWallASGIMiddleware(
+            app_404,
+            base_url=self.base_url,
+            internal_token=self.token,
+            hmac_secret=self.hmac_secret,
+            flush_interval_sec=0.05,
+        )
+        victim_ip = "198.51.100.222"
+        for p in ("/_ops/v2/export", "/%2e%2e/etc/passwd", "/%2e%2e/etc/passwd"):
+            sent_404: list[dict[str, Any]] = []
+            await mw_404(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": p,
+                    "query_string": b"",
+                    "headers": [(b"sec-fetch-site", b"cross-site"), (b"sec-fetch-dest", b"image")],
+                    "client": (victim_ip, 55555),
+                },
+                None,
+                lambda m: sent_404.append(m) or asyncio.sleep(0),
+            )
+        await asyncio.sleep(0.2)
+        self.assertFalse(mw_404.is_banned(victim_ip))
+        self.assertIsNone(self.engine.is_banned(victim_ip))
 
     def test_multi_stack_audit_cli_json_output(self) -> None:
         proc = subprocess.run(

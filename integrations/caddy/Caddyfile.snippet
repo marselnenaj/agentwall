@@ -1,68 +1,84 @@
 # AgentWall Caddy v2 integration snippet (100% stealth — zero AgentWall headers leaked)
 #
-# CRITICAL REAL-IP RULE:
-#   - Behind Cloudflare Tunnel (cloudflared on loopback):
-#       `{remote_host}` is 127.0.0.1 (protected!), so use `{http.request.header.CF-Connecting-IP}`
-#       ONLY when Caddy is reachable exclusively via your trusted Cloudflare Tunnel (0 open public ports).
-#   - Direct public origin (no CDN):
-#       Use `{remote_host}` so attackers CANNOT spoof client IP headers.
-#
-# Customization (Kerckhoffs's Principle):
-#   Replace `/_ops/v2` below with the unique AGENTWALL_LURE_PREFIX generated in /etc/agentwall/agentwall.env.
+# CRITICAL REAL-IP & ANTI-SPOOFING RULES:
+#   - Both variants explicitly STRIP spoofable client headers (-CF-Connecting-IP, -X-Real-IP,
+#     -X-Forwarded-For) before proxying to AgentWall so only X-AgentWall-Client-IP is honored.
+#   - Trap routes match GET/HEAD only (never forward slow-POST bodies to AgentWall).
+#   - Replace `/_ops/v2` below with your unique AGENTWALL_LURE_PREFIX from /etc/agentwall/agentwall.env.
+#   - Note: Caddy `forward_auth` fails closed if AgentWall is stopped; keep agentwall.service enabled.
 
 # --- Variant A: Behind Cloudflare Tunnel (Zero-Exposed Origin, RECOMMENDED) ---
+# Uses an explicit `route { ... }` block so @agentwall_canaries ALWAYS executes BEFORE
+# forward_auth (Caddy v2's default directive order otherwise runs forward_auth ahead of handle).
 (agentwall_cloudflare) {
 	@agentwall_canaries {
-		path /.env /.env.local /.env.production /.git/config /.git/HEAD /.aws/credentials /actuator/env /actuator/heapdump /api/debug/config /admin/backup.sql /backup.sql /db.sql /swagger-internal.json /wp-login.php /xmlrpc.php /phpinfo.php /server-status /_ops/v2 /_ops/v2/*
+		method GET HEAD
+		path_regexp agentwall_trap (?i)^/(?:\.env(?:\.local|\.production)?|\.git/(?:config|head)|\.aws/credentials|actuator/(?:env|heapdump)|api/debug/config|admin/backup\.sql|backup\.sql|db\.sql|swagger-internal\.json|wp-login\.php|xmlrpc\.php|phpinfo\.php|server-status|_ops/v2(?:/.*)?)$
 	}
 
-	handle @agentwall_canaries {
-		rewrite * /trap{uri}
-		reverse_proxy 127.0.0.1:8899 {
-			header_up X-AgentWall-Token {$AGENTWALL_INTERNAL_TOKEN}
-			header_up X-AgentWall-Client-IP {http.request.header.CF-Connecting-IP}
-			header_up X-Forwarded-Host {host}
-			transport http {
-				dial_timeout 1s
-				response_header_timeout 8s
+	route {
+		handle @agentwall_canaries {
+			rewrite * /trap{uri}
+			reverse_proxy 127.0.0.1:8899 {
+				header_up X-AgentWall-Token {$AGENTWALL_INTERNAL_TOKEN}
+				header_up X-AgentWall-Client-IP {http.request.header.CF-Connecting-IP}
+				header_up -CF-Connecting-IP
+				header_up -X-Real-IP
+				header_up -X-Forwarded-For
+				header_up X-Forwarded-Host {host}
+				transport http {
+					dial_timeout 1s
+					response_header_timeout 8s
+				}
 			}
 		}
-	}
 
-	# Stealth edge enforcement: NO AgentWall headers copied to external responses
-	forward_auth 127.0.0.1:8899 {
-		uri /internal/check
-		header_up X-AgentWall-Token {$AGENTWALL_INTERNAL_TOKEN}
-		header_up X-AgentWall-Client-IP {http.request.header.CF-Connecting-IP}
-		header_up X-Original-URI {uri}
-		header_up X-Original-Method {method}
+		forward_auth 127.0.0.1:8899 {
+			uri /internal/check
+			header_up X-AgentWall-Token {$AGENTWALL_INTERNAL_TOKEN}
+			header_up X-AgentWall-Client-IP {http.request.header.CF-Connecting-IP}
+			header_up -CF-Connecting-IP
+			header_up -X-Real-IP
+			header_up -X-Forwarded-For
+			header_up X-Original-URI {uri}
+			header_up X-Original-Method {method}
+		}
 	}
 }
 
 # --- Variant B: Direct Public Origin (No CDN / No Cloudflare) ---
 (agentwall_direct) {
 	@agentwall_canaries {
-		path /.env /.env.local /.env.production /.git/config /.git/HEAD /.aws/credentials /actuator/env /actuator/heapdump /api/debug/config /admin/backup.sql /backup.sql /db.sql /swagger-internal.json /wp-login.php /xmlrpc.php /phpinfo.php /server-status /_ops/v2 /_ops/v2/*
+		method GET HEAD
+		path_regexp agentwall_trap (?i)^/(?:\.env(?:\.local|\.production)?|\.git/(?:config|head)|\.aws/credentials|actuator/(?:env|heapdump)|api/debug/config|admin/backup\.sql|backup\.sql|db\.sql|swagger-internal\.json|wp-login\.php|xmlrpc\.php|phpinfo\.php|server-status|_ops/v2(?:/.*)?)$
 	}
 
-	handle @agentwall_canaries {
-		rewrite * /trap{uri}
-		reverse_proxy 127.0.0.1:8899 {
-			header_up X-AgentWall-Token {$AGENTWALL_INTERNAL_TOKEN}
-			header_up X-AgentWall-Client-IP {remote_host}
-			header_up X-Forwarded-Host {host}
-			transport http {
-				dial_timeout 1s
-				response_header_timeout 8s
+	route {
+		handle @agentwall_canaries {
+			rewrite * /trap{uri}
+			reverse_proxy 127.0.0.1:8899 {
+				header_up X-AgentWall-Token {$AGENTWALL_INTERNAL_TOKEN}
+				header_up X-AgentWall-Client-IP {remote_host}
+				header_up -CF-Connecting-IP
+				header_up -X-Real-IP
+				header_up -X-Forwarded-For
+				header_up X-Forwarded-Host {host}
+				transport http {
+					dial_timeout 1s
+					response_header_timeout 8s
+				}
 			}
 		}
-	}
 
-	forward_auth 127.0.0.1:8899 {
-		uri /internal/check
-		header_up X-AgentWall-Token {$AGENTWALL_INTERNAL_TOKEN}
-		header_up X-AgentWall-Client-IP {remote_host}
-		header_up X-Original-URI {uri}
-		header_up X-Original-Method {method}
+		forward_auth 127.0.0.1:8899 {
+			uri /internal/check
+			header_up X-AgentWall-Token {$AGENTWALL_INTERNAL_TOKEN}
+			header_up X-AgentWall-Client-IP {remote_host}
+			header_up -CF-Connecting-IP
+			header_up -X-Real-IP
+			header_up -X-Forwarded-For
+			header_up X-Original-URI {uri}
+			header_up X-Original-Method {method}
+		}
 	}
 }

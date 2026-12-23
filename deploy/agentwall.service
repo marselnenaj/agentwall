@@ -1,5 +1,5 @@
 [Unit]
-Description=AgentWall Defensive Firewall, Honeytoken Engine & Passive Tarpit
+Description=AgentWall Defensive Firewall, Stealth Honeytoken Engine & Passive Tarpit
 Documentation=https://github.com/marselnenaj/agentwall
 After=network-online.target
 Wants=network-online.target
@@ -9,12 +9,13 @@ Type=simple
 User=agentwall
 Group=agentwall
 WorkingDirectory=/opt/agentwall
-EnvironmentFile=-/etc/agentwall/agentwall.env
+# Default environment BEFORE EnvironmentFile so /etc/agentwall/agentwall.env overrides cleanly
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=AGENTWALL_HOST=127.0.0.1
 Environment=AGENTWALL_PORT=8899
 Environment=AGENTWALL_DB_PATH=/var/lib/agentwall/agentwall.db
+EnvironmentFile=-/etc/agentwall/agentwall.env
 ExecStart=/usr/bin/python3 -m agentwall.daemon
 Restart=on-failure
 RestartSec=3s
@@ -53,10 +54,14 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @reboot @swap @clock @module @raw-io @debug @obsolete @cpu-emulation
 
-# Network Isolation: loopback-only by default.
-# If you configure HTTPS outbound webhooks (AGENTWALL_NTFY_URL, AGENTWALL_WEBHOOK_URL,
-# or Cloudflare IP list sync), add the required destination IP ranges to IPAddressAllow=
-# or use AGENTWALL_NTFY_EXEC with a dedicated egress helper.
+# Network Isolation: loopback-only by default (applies to child processes too).
+# If you enable direct HTTPS outbound alerts (AGENTWALL_NTFY_URL, AGENTWALL_WEBHOOK_URL,
+# Cloudflare WAF sync) or an egress AGENTWALL_NTFY_EXEC script, create a drop-in:
+#   systemctl edit agentwall.service
+#   [Service]
+#   IPAddressDeny=
+#   IPAddressAllow=any
+# (or allowlist your DNS resolver + specific alert destination CIDRs, or relay via a loopback socket).
 IPAddressDeny=any
 IPAddressAllow=localhost
 

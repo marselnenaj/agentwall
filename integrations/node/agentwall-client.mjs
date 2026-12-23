@@ -1,29 +1,33 @@
 /**
  * AgentWall zero-dependency Node.js 18+ client.
  *
- * Features:
- * - Strict loopback-only SSRF guard (rejects non-loopback baseUrl by default)
- * - Sub-0.01ms in-RAM ban Map lookup with IPv4-mapped IPv6 canonicalization
- * - Fail-open design (daemon outage never breaks legitimate traffic)
- * - Cryptographically verified stealth HMAC-SHA256 honeytoken detection
- *   (zero false positives even when using your real production key prefix!)
- * - Zero-PII telemetry (strips credentials, cookies, and query secrets)
+ * Security invariants:
+ * - Strict loopback-only SSRF guard (exact IPv4/IPv6 loopback check; rejects 127.evil.com!)
+ * - Disables HTTP redirects (`redirect: "error"`) on all daemon calls
+ * - Protects loopback, RFC1918, link-local, CGNAT, and Tailscale IPs from local self-banning
+ * - Sub-0.01ms O(1) in-RAM ban Map lookup with IPv4-mapped IPv6 canonicalization
+ * - Constant-time HMAC-SHA256 stealth honeytoken verification (bounded candidate scan, 0% FP)
+ * - Batched, bounded zero-PII 4xx telemetry queue (prevents fetch storms under 404 floods)
  */
 
 import crypto from "node:crypto";
+import net from "node:net";
 
 export const DEFAULT_CANARY_PREFIXES = ["ak_live_", "sk_live_"];
 export const DEFAULT_LURE_PREFIX = "/_ops/v2/";
 const TOKEN_SALT_HEX_LEN = 8;
 const TOKEN_TAG_HEX_LEN = 24;
 const TOKEN_BODY_HEX_LEN = TOKEN_SALT_HEX_LEN + TOKEN_TAG_HEX_LEN;
+const MAX_TOKEN_CANDIDATES = 16;
+const MAX_TOKEN_SCAN_BYTES = 4096;
+const MAX_TELEMETRY_QUEUE = 500;
 
 export const CANARY_EXACT_PATHS = new Set([
   "/.env",
   "/.env.local",
   "/.env.production",
   "/.git/config",
-  "/.git/HEAD",
+  "/.git/head",
   "/.aws/credentials",
   "/actuator/env",
   "/actuator/heapdump",
@@ -38,10 +42,8 @@ export const CANARY_EXACT_PATHS = new Set([
   "/server-status",
 ]);
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-
 /**
- * Canonicalize an IP string (strips ::ffff: IPv4-mapped IPv6 prefix, brackets, whitespace).
+ * Canonicalize an IP string (strips ::ffff: IPv4-mapped IPv6 prefix, brackets, scope, whitespace).
  */
 export function normalizeIp(raw) {
   if (typeof raw !== "string") return "";
@@ -50,17 +52,70 @@ export function normalizeIp(raw) {
   if (s.startsWith("[")) {
     const end = s.indexOf("]");
     if (end !== -1) s = s.slice(1, end);
+  } else if (s.includes(":") && s.includes(".") && s.indexOf(":") === s.lastIndexOf(":")) {
+    // Strip IPv4:port (e.g. 203.0.113.5:54321)
+    s = s.slice(0, s.indexOf(":"));
   }
   const pct = s.indexOf("%");
   if (pct !== -1) s = s.slice(0, pct);
   if (s.toLowerCase().startsWith("::ffff:")) {
-    s = s.slice(7);
+    const mapped = s.slice(7);
+    if (net.isIP(mapped) === 4) return mapped;
+  }
+  const ver = net.isIP(s);
+  if (ver === 4) return s;
+  if (ver === 6) {
+    try {
+      // RFC 5952 lowercase compressed canonical IPv6 form via WHATWG URL parser
+      const u = new URL(`http://[${s}]`);
+      const canon = u.hostname.slice(1, -1).toLowerCase();
+      // Convert hex IPv4-mapped IPv6 (e.g. ::ffff:7f00:1 from 0:0:0:0:0:ffff:127.0.0.1) back to dotted IPv4
+      const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canon);
+      if (mappedHex) {
+        const hi = parseInt(mappedHex[1], 16);
+        const lo = parseInt(mappedHex[2], 16);
+        return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      }
+      return canon;
+    } catch {
+      return s.toLowerCase();
+    }
   }
   return s;
 }
 
 /**
- * Enforce loopback-only AgentWall daemon URL to prevent accidental SSRF.
+ * Return true if IP is loopback, RFC1918, link-local, CGNAT/Tailscale, or invalid.
+ * Protected IPs must NEVER be inserted into the local ban Map (prevents reverse-proxy self-DoS).
+ */
+export function isProtectedIp(raw) {
+  const ip = normalizeIp(raw);
+  if (!ip) return true;
+  const low = ip.toLowerCase();
+  const ver = net.isIP(ip);
+  if (ver === 4) {
+    const parts = ip.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+    return false;
+  }
+  if (ver === 6) {
+    if (low === "::1" || low === "::") return true;
+    if (/^fe[89ab][0-9a-f]:/.test(low) || low.startsWith("fc") || low.startsWith("fd")) return true;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Strict loopback-only SSRF guard (rejects 127.evil.com, non-loopback IPs, credentials).
  */
 export function validateAgentWallBaseUrl(baseUrl, { allowNonLoopback = false } = {}) {
   let parsed;
@@ -78,8 +133,12 @@ export function validateAgentWallBaseUrl(baseUrl, { allowNonLoopback = false } =
     throw new Error("AgentWall baseUrl must not contain embedded credentials");
   }
 
-  const host = parsed.hostname.toLowerCase();
-  const isLoopback = LOOPBACK_HOSTS.has(host) || host.startsWith("127.");
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  let isLoopback = host === "localhost" || host === "::1";
+  if (!isLoopback && net.isIP(host) === 4) {
+    isLoopback = host.split(".")[0] === "127";
+  }
+
   if (!allowNonLoopback && !isLoopback) {
     throw new Error(
       `Refusing non-loopback AgentWall baseUrl (${host}). Pass allowNonLoopback: true only if intentional.`
@@ -97,25 +156,39 @@ function normalizeLurePrefix(raw) {
   let p = String(raw || DEFAULT_LURE_PREFIX).trim();
   if (!p.startsWith("/")) p = "/" + p;
   if (!p.endsWith("/")) p = p + "/";
+  p = p.replace(/\/{2,}/g, "/");
+  if (!/^\/[A-Za-z0-9/_-]{2,64}\/$/.test(p) || p.includes("..")) {
+    return DEFAULT_LURE_PREFIX;
+  }
   return p;
 }
 
+function normalizeMatchPath(rawUrl) {
+  let decoded = String(rawUrl || "/").split("?")[0];
+  try {
+    decoded = decodeURIComponent(decodeURIComponent(decoded));
+  } catch {
+    // keep raw on malformed percent encoding
+  }
+  const collapsed = decoded.replace(/\/{2,}/g, "/").trim();
+  return (collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed).toLowerCase();
+}
+
 export function isCanaryPath(rawUrl, { lurePrefix = DEFAULT_LURE_PREFIX, extraPaths = [] } = {}) {
-  const pathname = String(rawUrl || "/").split("?")[0];
+  const pathname = normalizeMatchPath(rawUrl);
   if (CANARY_EXACT_PATHS.has(pathname)) {
     return true;
   }
   for (const p of extraPaths) {
-    if (pathname === p) return true;
+    if (pathname === normalizeMatchPath(p)) return true;
   }
-  const lure = normalizeLurePrefix(lurePrefix);
+  const lure = normalizeLurePrefix(lurePrefix).toLowerCase();
   const lureBase = lure.slice(0, -1);
   return pathname === lureBase || pathname.startsWith(lure);
 }
 
 /**
  * Constant-time HMAC-SHA256 verification of a stealth AgentWall honeytoken.
- * Real production keys sharing the exact same prefix fail this check -> 0% FP.
  */
 export function verifyHoneytoken(
   candidate,
@@ -130,7 +203,7 @@ export function verifyHoneytoken(
     if (!candidate.startsWith(prefix)) continue;
     const body = candidate.slice(prefix.length);
     if (body.length !== TOKEN_BODY_HEX_LEN || !/^[0-9a-f]{32}$/.test(body)) {
-      return false;
+      continue;
     }
     const salt = body.slice(0, TOKEN_SALT_HEX_LEN);
     const tag = body.slice(TOKEN_SALT_HEX_LEN);
@@ -139,51 +212,88 @@ export function verifyHoneytoken(
       .update(`v2:verify:${prefix}:${salt}`, "utf8")
       .digest("hex")
       .slice(0, TOKEN_TAG_HEX_LEN);
-    return crypto.timingSafeEqual(Buffer.from(tag, "ascii"), Buffer.from(expected, "ascii"));
+    if (crypto.timingSafeEqual(Buffer.from(tag, "ascii"), Buffer.from(expected, "ascii"))) {
+      return true;
+    }
   }
   return false;
 }
 
-/**
- * Scan request headers/URL for cryptographically verified stealth honeytokens.
- * Requires hmacSecret so real production keys with identical prefixes are NEVER flagged.
- */
-export function detectVerifiedHoneytoken({
-  url = "",
-  headers = {},
-  hmacSecret = "",
-  prefixes = DEFAULT_CANARY_PREFIXES,
-} = {}) {
-  if (!hmacSecret || !prefixes.length) return null;
-  const rx = new RegExp(
-    `(?:${prefixes.map(escapeRegex).join("|")})[0-9a-f]{${TOKEN_BODY_HEX_LEN}}`,
-    "g"
-  );
-  const candidates = [
-    url,
-    headers.authorization,
-    headers.Authorization,
-    headers["x-api-key"],
-    headers["X-API-Key"],
-    headers.cookie,
-    headers.Cookie,
-  ];
-  for (const val of candidates) {
-    if (typeof val !== "string" || !val) continue;
-    const matches = val.match(rx);
-    if (!matches) continue;
-    for (const tok of matches) {
-      if (verifyHoneytoken(tok, { hmacSecret, prefixes })) {
-        return tok;
+function _getHeaderCI(headers, name) {
+  if (!headers) return "";
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) {
+      return Array.isArray(v) ? String(v[0] || "") : String(v || "");
+    }
+  }
+  return "";
+}
+
+function isCrossSiteGetOrHead(method, headers) {
+  const m = String(method || "GET").toUpperCase();
+  if (m !== "GET" && m !== "HEAD") return false;
+  return _getHeaderCI(headers, "sec-fetch-site").trim().toLowerCase() === "cross-site";
+}
+
+function _scanCandidates(rawValues, rx, hmacSecret, prefixes) {
+  const seen = new Set();
+  let checked = 0;
+  for (const rawVal of rawValues) {
+    const vals = Array.isArray(rawVal) ? rawVal : [rawVal];
+    for (const val of vals) {
+      if (typeof val !== "string" || !val) continue;
+      const matches = val.slice(0, MAX_TOKEN_SCAN_BYTES).match(rx);
+      if (!matches) continue;
+      for (const tok of matches) {
+        if (seen.has(tok)) continue;
+        seen.add(tok);
+        if (checked >= MAX_TOKEN_CANDIDATES) return null;
+        checked += 1;
+        if (verifyHoneytoken(tok, { hmacSecret, prefixes })) {
+          return tok;
+        }
       }
     }
   }
   return null;
 }
 
-/**
- * Strip query strings and PII before sending telemetry to AgentWall.
- */
+export function detectVerifiedHoneytokenWithSource({
+  url = "",
+  headers = {},
+  hmacSecret = "",
+  prefixes = DEFAULT_CANARY_PREFIXES,
+} = {}) {
+  if (!hmacSecret || !prefixes.length) return null;
+  const sorted = [...prefixes].sort((a, b) => b.length - a.length);
+  const rx = new RegExp(
+    `(?<![A-Za-z0-9_])(?:${sorted.map(escapeRegex).join("|")})[0-9a-f]{${TOKEN_BODY_HEX_LEN}}(?![0-9a-fA-F])`,
+    "g"
+  );
+  // Scan unforgeable auth headers FIRST with their own dedicated budget (immune to query padding & CSRF)
+  const authHeaderVals = [
+    headers.authorization,
+    headers.Authorization,
+    headers["proxy-authorization"],
+    headers["x-api-key"],
+    headers["X-API-Key"],
+    headers["x-auth-token"],
+  ];
+  const viaAuth = _scanCandidates(authHeaderVals, rx, hmacSecret, prefixes);
+  if (viaAuth) return { token: viaAuth, viaAuthHeader: true };
+
+  const urlVals = [url, headers.cookie, headers.Cookie, headers.referer, headers.Referer];
+  const viaUrl = _scanCandidates(urlVals, rx, hmacSecret, prefixes);
+  if (viaUrl) return { token: viaUrl, viaAuthHeader: false };
+  return null;
+}
+
+export function detectVerifiedHoneytoken(opts = {}) {
+  const res = detectVerifiedHoneytokenWithSource(opts);
+  return res ? res.token : null;
+}
+
 export function sanitizeTelemetryPath(rawUrl) {
   const raw = String(rawUrl || "/");
   const qIdx = raw.indexOf("?");
@@ -199,6 +309,7 @@ export class AgentWallClient {
     canaryPrefixes = DEFAULT_CANARY_PREFIXES,
     lurePrefix = DEFAULT_LURE_PREFIX,
     syncIntervalMs = 5000,
+    flushIntervalMs = 500,
     timeoutMs = 1500,
     allowNonLoopback = false,
     onError = null,
@@ -212,6 +323,7 @@ export class AgentWallClient {
       : DEFAULT_CANARY_PREFIXES.slice();
     this.lurePrefix = normalizeLurePrefix(lurePrefix);
     this.syncIntervalMs = Math.max(500, Number(syncIntervalMs) || 5000);
+    this.flushIntervalMs = Math.max(100, Number(flushIntervalMs) || 500);
     this.timeoutMs = Math.max(100, Number(timeoutMs) || 1500);
     this.onError = typeof onError === "function" ? onError : null;
     this._fetch = fetchImpl;
@@ -219,14 +331,14 @@ export class AgentWallClient {
     /** @type {Map<string, number>} canonicalIp -> expiresAtMs */
     this._bans = new Map();
     this._timer = null;
+    this._telemetryQueue = [];
+    this._flushTimer = null;
+    this._flushing = false;
   }
 
-  /**
-   * O(1) (< 0.01ms) in-RAM ban check with IPv4-mapped IPv6 canonicalization.
-   */
   isBanned(ip, nowMs = Date.now()) {
     const canon = normalizeIp(ip);
-    if (!canon) return false;
+    if (!canon || isProtectedIp(canon)) return false;
     const exp = this._bans.get(canon);
     if (exp === undefined) return false;
     if (exp <= nowMs) {
@@ -256,19 +368,21 @@ export class AgentWallClient {
       clearInterval(this._timer);
       this._timer = null;
     }
+    if (this._flushTimer) {
+      clearTimeout(this._flushTimer);
+      this._flushTimer = null;
+    }
   }
 
-  /**
-   * Pull active bans from GET /internal/bans. Fails open on error/timeout.
-   */
   async syncBans() {
     try {
-      const resp = await this._fetch(`${this.baseUrl}/internal/bans`, {
+      const resp = await this._fetch(`${this.baseUrl}/internal/bans?format=compact`, {
         method: "GET",
         headers: {
           "X-AgentWall-Token": this.internalToken,
           Accept: "application/json",
         },
+        redirect: "error",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
       if (!resp.ok) return false;
@@ -278,10 +392,18 @@ export class AgentWallClient {
       const next = new Map();
       const nowMs = Date.now();
       for (const entry of data.bans) {
-        if (!entry || typeof entry.ip !== "string") continue;
-        const canon = normalizeIp(entry.ip);
-        const expMs = Number(entry.expires_at) * 1000;
-        if (canon && Number.isFinite(expMs) && expMs > nowMs) {
+        let rawIp = "";
+        let expSec = 0;
+        if (Array.isArray(entry) && entry.length >= 2) {
+          rawIp = String(entry[0]);
+          expSec = Number(entry[1]);
+        } else if (entry && typeof entry.ip === "string") {
+          rawIp = entry.ip;
+          expSec = Number(entry.expires_at);
+        }
+        const canon = normalizeIp(rawIp);
+        const expMs = expSec * 1000;
+        if (canon && !isProtectedIp(canon) && Number.isFinite(expMs) && expMs > nowMs) {
           next.set(canon, expMs);
         }
       }
@@ -293,23 +415,103 @@ export class AgentWallClient {
     }
   }
 
-  /**
-   * Report zero-PII request telemetry to POST /internal/telemetry. Fails open.
-   */
-  async reportTelemetry({ ip, method = "GET", url = "/", status = 200, headers = {} }) {
+  enqueueTelemetry({ ip, method = "GET", url = "/", status = 200, headers = {} }) {
     const canon = normalizeIp(ip);
-    const verifiedToken = detectVerifiedHoneytoken({
+    if (!canon || isProtectedIp(canon)) return;
+    const hit = detectVerifiedHoneytokenWithSource({
       url,
       headers,
       hmacSecret: this.hmacSecret,
       prefixes: this.canaryPrefixes,
     });
+    const crossSite = isCrossSiteGetOrHead(method, headers);
+    const secFetchSite = _getHeaderCI(headers, "sec-fetch-site");
+    const secFetchDest = _getHeaderCI(headers, "sec-fetch-dest");
+    const sendToken = hit && (!crossSite || hit.viaAuthHeader) ? hit.token : null;
+    if (this._telemetryQueue.length >= MAX_TELEMETRY_QUEUE) {
+      this._telemetryQueue.shift();
+    }
+    this._telemetryQueue.push({
+      ip: canon,
+      method: String(method || "GET").toUpperCase(),
+      path: sanitizeTelemetryPath(url),
+      status: Number(status) || 0,
+      ...(secFetchSite ? { sec_fetch_site: secFetchSite } : {}),
+      ...(secFetchDest ? { sec_fetch_dest: secFetchDest } : {}),
+      ...(sendToken ? { canary_token: sendToken } : {}),
+      ...(sendToken && hit.viaAuthHeader ? { canary_token_via_header: true } : {}),
+    });
+    if (!this._flushTimer) {
+      this._flushTimer = setTimeout(() => {
+        this._flushTimer = null;
+        void this.flushTelemetry();
+      }, this.flushIntervalMs);
+      if (typeof this._flushTimer.unref === "function") {
+        this._flushTimer.unref();
+      }
+    }
+  }
+
+  async flushTelemetry() {
+    if (this._flushing || this._telemetryQueue.length === 0) return;
+    this._flushing = true;
+    const batch = this._telemetryQueue.splice(0, 100);
+    try {
+      const resp = await this._fetch(`${this.baseUrl}/internal/telemetry`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-AgentWall-Token": this.internalToken,
+        },
+        body: JSON.stringify({ events: batch }),
+        redirect: "error",
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        for (const r of Array.isArray(data?.results) ? data.results : []) {
+          if (r && r.banned && r.expires_at && r.ip && !isProtectedIp(r.ip)) {
+            this._bans.set(normalizeIp(r.ip), Number(r.expires_at) * 1000);
+          }
+        }
+      }
+    } catch (err) {
+      if (this.onError) this.onError(err);
+    } finally {
+      this._flushing = false;
+      if (this._telemetryQueue.length > 0 && !this._flushTimer) {
+        this._flushTimer = setTimeout(() => {
+          this._flushTimer = null;
+          void this.flushTelemetry();
+        }, this.flushIntervalMs);
+        if (typeof this._flushTimer.unref === "function") {
+          this._flushTimer.unref();
+        }
+      }
+    }
+  }
+
+  async reportTelemetry({ ip, method = "GET", url = "/", status = 200, headers = {} }) {
+    const canon = normalizeIp(ip);
+    const hit = detectVerifiedHoneytokenWithSource({
+      url,
+      headers,
+      hmacSecret: this.hmacSecret,
+      prefixes: this.canaryPrefixes,
+    });
+    const crossSite = isCrossSiteGetOrHead(method, headers);
+    const secFetchSite = _getHeaderCI(headers, "sec-fetch-site");
+    const secFetchDest = _getHeaderCI(headers, "sec-fetch-dest");
+    const sendToken = hit && (!crossSite || hit.viaAuthHeader) ? hit.token : null;
     const payload = {
       ip: canon,
       method: String(method || "GET").toUpperCase(),
       path: sanitizeTelemetryPath(url),
       status: Number(status) || 0,
-      ...(verifiedToken ? { canary_token: verifiedToken } : {}),
+      ...(secFetchSite ? { sec_fetch_site: secFetchSite } : {}),
+      ...(secFetchDest ? { sec_fetch_dest: secFetchDest } : {}),
+      ...(sendToken ? { canary_token: sendToken } : {}),
+      ...(sendToken && hit.viaAuthHeader ? { canary_token_via_header: true } : {}),
     };
 
     try {
@@ -320,11 +522,12 @@ export class AgentWallClient {
           "X-AgentWall-Token": this.internalToken,
         },
         body: JSON.stringify(payload),
+        redirect: "error",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
       if (!resp.ok) return { banned: false, failOpen: true };
       const data = await resp.json();
-      if (data && data.banned && data.expires_at && canon) {
+      if (data && data.banned && data.expires_at && canon && !isProtectedIp(canon)) {
         this._bans.set(canon, Number(data.expires_at) * 1000);
       }
       return data;
@@ -334,12 +537,6 @@ export class AgentWallClient {
     }
   }
 
-  /**
-   * Express / Node http middleware:
-   * - Instant O(1) in-RAM ban check (< 0.01ms)
-   * - Instant cryptographic HMAC honeytoken interception (0% FP on real keys!)
-   * - Non-blocking error/auth status telemetry on response finish
-   */
   middleware({ getClientIp } = {}) {
     const resolveIp =
       typeof getClientIp === "function"
@@ -355,21 +552,28 @@ export class AgentWallClient {
         return;
       }
 
-      const verifiedToken = detectVerifiedHoneytoken({
+      const hit = detectVerifiedHoneytokenWithSource({
         url: req.url,
         headers: req.headers,
         hmacSecret: this.hmacSecret,
         prefixes: this.canaryPrefixes,
       });
-      if (verifiedToken) {
-        this._bans.set(ip, Date.now() + 7 * 86400 * 1000);
-        void this.reportTelemetry({
-          ip,
-          method: req.method,
-          url: req.url,
-          status: 403,
-          headers: req.headers,
-        });
+      if (hit) {
+        const crossSite = isCrossSiteGetOrHead(req.method, req.headers);
+        // Guard against cross-site <img>/<iframe>/fetch(no-cors)/Referer ban weaponization
+        if (!crossSite || hit.viaAuthHeader) {
+          // NEVER locally ban a protected/loopback/proxy IP (prevents 1-request reverse-proxy self-DoS!)
+          if (ip && !isProtectedIp(ip)) {
+            this._bans.set(ip, Date.now() + 7 * 86400 * 1000);
+          }
+          void this.reportTelemetry({
+            ip,
+            method: req.method,
+            url: req.url,
+            status: 403,
+            headers: req.headers,
+          });
+        }
         res.statusCode = 403;
         res.setHeader("Content-Type", "application/json");
         res.end('{"error":"forbidden"}');
@@ -378,12 +582,17 @@ export class AgentWallClient {
 
       res.on("finish", () => {
         if (res.statusCode >= 400 && res.statusCode < 500) {
-          void this.reportTelemetry({
+          const secFetchSite = _getHeaderCI(req.headers, "sec-fetch-site");
+          const secFetchDest = _getHeaderCI(req.headers, "sec-fetch-dest");
+          const safeHeaders = {};
+          if (secFetchSite) safeHeaders["sec-fetch-site"] = secFetchSite;
+          if (secFetchDest) safeHeaders["sec-fetch-dest"] = secFetchDest;
+          this.enqueueTelemetry({
             ip,
             method: req.method,
             url: req.url,
             status: res.statusCode,
-            headers: {},
+            headers: safeHeaders,
           });
         }
       });

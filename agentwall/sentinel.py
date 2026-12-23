@@ -1,12 +1,14 @@
 """AgentWall Host Runtime Sentinel.
 
 Zero external dependencies (Python 3.10+ stdlib only).
-Pure parsing functions are testable without root privileges:
+Pure parsing functions are testable without elevated privileges:
 - parse_public_listeners(ss_output): flags unexpected public TCP LISTEN / UDP sockets
-  outside loopback (127.0.0.0/8, ::1) and Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48, %tailscale0).
+  outside loopback (127.0.0.0/8, ::1), Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48,
+  %tailscale0, UDP 41641), and allowed web ports (80, 443).
 - parse_suspicious_egress(ss_output, watched_procs, allowed_ports): flags unexpected
-  non-443/80/53 outbound TCP connections from web/DB processes (reverse shell / C2 detection).
-- Defense health check (agentwall.service active) + cooldown-deduplicated alert delivery.
+  non-443/80/53 outbound TCP connections from web/DB/shell processes to public IPs.
+- Defense health check (agentwall.service active) + cooldown-deduplicated alert delivery
+  with safe root/sentinel-isolated state directory (/var/lib/agentwall-sentinel).
 """
 
 from __future__ import annotations
@@ -17,50 +19,65 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
 
-from .alerts import AlertDispatcher, CGNAT_NET, TAILSCALE_ULA_NET
+from .alerts import AlertDispatcher, CGNAT_NET, TAILSCALE_ULA_NET, _SAFE_EXEC_ENV
 
 LOG = logging.getLogger("agentwall.sentinel")
 
 DEFAULT_ALLOWED_LISTEN_PORTS: frozenset[int] = frozenset({80, 443})
+DEFAULT_ALLOWED_UDP_PORTS: frozenset[int] = frozenset({41641})  # Tailscale WireGuard UDP
 DEFAULT_ALLOWED_EGRESS_PORTS: frozenset[int] = frozenset({53, 80, 443})
-DEFAULT_WATCHED_PROCS: frozenset[str] = frozenset(
-    {
-        "node",
-        "python3",
-        "python",
-        "postgres",
-        "caddy",
-        "nginx",
-        "php-fpm",
-        "ruby",
-        "java",
-        "gunicorn",
-        "uvicorn",
-        "bun",
-        "deno",
-    }
+DEFAULT_ALLOWED_LOCAL_INBOUND_PORTS: frozenset[int] = frozenset({80, 443, 3000, 8000, 8080})
+DEFAULT_WATCHED_PROC_PREFIXES: tuple[str, ...] = (
+    "node",
+    "python",
+    "postgres",
+    "mysql",
+    "mariadbd",
+    "mongod",
+    "redis",
+    "valkey",
+    "caddy",
+    "nginx",
+    "traefik",
+    "php-fpm",
+    "php",
+    "ruby",
+    "java",
+    "gunicorn",
+    "uvicorn",
+    "bun",
+    "deno",
+    "bash",
+    "dash",
+    "sh",
+    "nc",
+    "ncat",
+    "socat",
+    "curl",
+    "wget",
 )
 
 PROC_RE = re.compile(r'\("([^"]+)"\s*,\s*pid=(\d+)')
 PROC_NAME_ONLY_RE = re.compile(r'\("([^"]+)"')
 
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
 
 def _split_addr_port(endpoint: str) -> tuple[str, int | None, str | None]:
-    """Parse an ss endpoint token like '[fd7a:115c:a1e0::1]:443', '127.0.0.53%lo:53',
-    '*:443', '0.0.0.0:5432', '[::]:80', or a CGNAT %tailscale0:22 endpoint.
-
-    Returns (raw_ip_or_wildcard, port, interface_name_or_none).
-    """
     tok = endpoint.strip()
     if not tok:
         return "", None, None
 
     iface: str | None = None
-    # Bracketed IPv6: [addr%iface]:port
     if tok.startswith("["):
         close = tok.find("]")
         if close == -1:
@@ -68,14 +85,23 @@ def _split_addr_port(endpoint: str) -> tuple[str, int | None, str | None]:
         host_part = tok[1:close]
         rest = tok[close + 1 :]
         port: int | None = None
-        if rest.startswith(":"):
+        if rest.startswith("%"):
+            # Linux ss emits "[fe80::1]%enp6s0:546" or "[::]%tailscale0:22"
+            if ":" in rest:
+                iface_part, p_str = rest[1:].rsplit(":", 1)
+                iface = iface_part or None
+                port = int(p_str) if p_str.isdigit() else None
+            else:
+                iface = rest[1:] or None
+        elif rest.startswith(":"):
             p_str = rest[1:]
             port = int(p_str) if p_str.isdigit() else None
         if "%" in host_part:
-            host_part, iface = host_part.split("%", 1)
+            host_part, inner_iface = host_part.split("%", 1)
+            if not iface:
+                iface = inner_iface
         return host_part, port, iface
 
-    # Unbracketed: split on last colon
     if ":" not in tok:
         return tok, None, None
     host_part, p_str = tok.rsplit(":", 1)
@@ -86,7 +112,6 @@ def _split_addr_port(endpoint: str) -> tuple[str, int | None, str | None]:
 
 
 def _is_loopback_or_tailscale(host: str, iface: str | None) -> bool:
-    """Return True iff host/interface is strictly loopback or Tailscale."""
     if iface:
         if iface == "lo" or iface.startswith("tailscale"):
             return True
@@ -103,13 +128,23 @@ def _is_loopback_or_tailscale(host: str, iface: str | None) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
 
-    if ip.is_loopback:
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast:
         return True
     if isinstance(ip, ipaddress.IPv4Address) and ip in CGNAT_NET:
         return True
     if isinstance(ip, ipaddress.IPv6Address) and ip in TAILSCALE_ULA_NET:
         return True
     return False
+
+
+def _is_rfc1918_ip(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _RFC1918_NETS)
 
 
 def _extract_processes(line: str) -> list[tuple[str, int | None]]:
@@ -122,15 +157,22 @@ def _extract_processes(line: str) -> list[tuple[str, int | None]]:
     return found
 
 
+def _matches_watched_proc(proc_name: str, watched: set[str] | frozenset[str] | tuple[str, ...]) -> bool:
+    low = proc_name.lower()
+    for w in watched:
+        if low == w or (len(w) >= 3 and low.startswith(w)):
+            return True
+    return False
+
+
 def parse_public_listeners(
     ss_output: str,
     allowed_ports: set[int] | frozenset[int] | None = None,
+    allowed_udp_ports: set[int] | frozenset[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Flag unexpected TCP LISTEN or UDP sockets outside loopback & Tailscale.
-
-    Accepts output from `ss -tulnpH` (with or without headers/process info).
-    """
-    allowed = DEFAULT_ALLOWED_LISTEN_PORTS if allowed_ports is None else allowed_ports
+    """Flag unexpected TCP LISTEN or UDP sockets outside loopback & Tailscale."""
+    allowed_tcp = DEFAULT_ALLOWED_LISTEN_PORTS if allowed_ports is None else allowed_ports
+    allowed_udp = DEFAULT_ALLOWED_UDP_PORTS if allowed_udp_ports is None else allowed_udp_ports
     findings: list[dict[str, Any]] = []
 
     for raw_line in ss_output.splitlines():
@@ -142,8 +184,6 @@ def parse_public_listeners(
         if len(parts) < 5:
             continue
 
-        # Handle both `ss -tulnpH` (Netid State Recv-Q Send-Q Local Peer ...)
-        # and `ss -tlnpH` (State Recv-Q Send-Q Local Peer ...)
         if parts[0].lower() in {"tcp", "udp", "tcp6", "udp6"}:
             proto = parts[0].lower()
             state = parts[1].upper()
@@ -162,7 +202,9 @@ def parse_public_listeners(
         if _is_loopback_or_tailscale(host, iface):
             continue
 
-        if port is not None and port in allowed:
+        if proto.startswith("tcp") and port is not None and port in allowed_tcp:
+            continue
+        if proto.startswith("udp") and port is not None and port in allowed_udp:
             continue
 
         procs = _extract_processes(line)
@@ -184,15 +226,15 @@ def parse_public_listeners(
 
 def parse_suspicious_egress(
     ss_output: str,
-    watched_procs: set[str] | frozenset[str] | None = None,
+    watched_procs: set[str] | frozenset[str] | tuple[str, ...] | None = None,
     allowed_ports: set[int] | frozenset[int] | None = None,
+    allowed_local_ports: set[int] | frozenset[int] | None = None,
+    allow_rfc1918_egress: bool = True,
 ) -> list[dict[str, Any]]:
-    """Flag unexpected outbound TCP connections from watched web/DB processes.
-
-    Accepts output from `ss -tnpH state established` or `ss -tnpH`.
-    """
-    watched = {p.lower() for p in (DEFAULT_WATCHED_PROCS if watched_procs is None else watched_procs)}
+    """Flag unexpected outbound TCP connections from watched web/DB/shell processes."""
+    watched = tuple(p.lower() for p in (DEFAULT_WATCHED_PROC_PREFIXES if watched_procs is None else watched_procs))
     allowed = DEFAULT_ALLOWED_EGRESS_PORTS if allowed_ports is None else allowed_ports
+    local_inbound = DEFAULT_ALLOWED_LOCAL_INBOUND_PORTS if allowed_local_ports is None else allowed_local_ports
     findings: list[dict[str, Any]] = []
 
     for raw_line in ss_output.splitlines():
@@ -204,10 +246,9 @@ def parse_suspicious_egress(
         if len(parts) < 5:
             continue
 
-        # Handle `ss -tnpH` (ESTAB 0 0 local peer users:...)
-        # or `ss -tnpH state established` (0 0 local peer users:...)
-        # or `ss -antpH` (tcp ESTAB 0 0 local peer users:...)
         if parts[0].lower() in {"tcp", "tcp6"}:
+            if len(parts) < 6:
+                continue
             state = parts[1].upper()
             if state != "ESTAB":
                 continue
@@ -218,27 +259,27 @@ def parse_suspicious_egress(
                 continue
             local_ep, peer_ep = parts[3], parts[4]
         else:
-            # Output of `ss -tnpH state established` omits the State column
             local_ep, peer_ep = parts[2], parts[3]
 
         procs = _extract_processes(line)
         if not procs:
             continue
 
-        matched_procs = [(n, pid) for n, pid in procs if n.lower() in watched]
+        matched_procs = [(n, pid) for n, pid in procs if _matches_watched_proc(n, watched)]
         if not matched_procs:
             continue
 
         peer_host, peer_port, peer_iface = _split_addr_port(peer_ep)
         if _is_loopback_or_tailscale(peer_host, peer_iface):
             continue
+        if allow_rfc1918_egress and _is_rfc1918_ip(peer_host):
+            continue
 
         if peer_port is not None and peer_port in allowed:
             continue
 
-        # Ignore inbound connections where our LOCAL port is 80/443 (client connecting to our web server!)
         _, local_port, _ = _split_addr_port(local_ep)
-        if local_port in {80, 443}:
+        if local_port is not None and local_port in local_inbound:
             continue
 
         proc_name, proc_pid = matched_procs[0]
@@ -257,14 +298,25 @@ def parse_suspicious_egress(
     return findings
 
 
+def _resolve_sys_bin(name: str) -> str:
+    for prefix in ("/usr/sbin", "/usr/bin", "/sbin", "/bin"):
+        cand = os.path.join(prefix, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which(name, path=_SAFE_EXEC_ENV["PATH"])
+    return found or name
+
+
 def _run_cmd(argv: list[str], timeout: float = 5.0) -> tuple[int, str]:
     try:
+        resolved = [_resolve_sys_bin(argv[0]), *argv[1:]]
         proc = subprocess.run(
-            argv,
+            resolved,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             timeout=timeout,
+            env=_SAFE_EXEC_ENV,
             check=False,
         )
         return proc.returncode, proc.stdout
@@ -290,10 +342,23 @@ def _parse_int_set(raw: str | None, default: frozenset[int]) -> set[int]:
     return out
 
 
-def _parse_str_set(raw: str | None, default: frozenset[str]) -> set[str]:
+def _parse_str_tuple(raw: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
     if not raw or not raw.strip():
-        return set(default)
-    return {p.strip().lower() for p in raw.split(",") if p.strip()}
+        return default
+    return tuple(p.strip().lower() for p in raw.split(",") if p.strip())
+
+
+def _drop_ambient_capabilities() -> None:
+    """Clear Linux ambient capabilities (PR_CAP_AMBIENT_CLEAR_ALL) before alerting/subprocesses."""
+    if sys.platform != "linux":
+        return
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None)
+        # PR_CAP_AMBIENT = 47, PR_CAP_AMBIENT_CLEAR_ALL = 4
+        libc.prctl(47, 4, 0, 0, 0)
+    except Exception:
+        pass
 
 
 def run_sentinel(
@@ -307,28 +372,50 @@ def run_sentinel(
         os.environ.get("AGENTWALL_SENTINEL_ALLOWED_LISTEN_PORTS"),
         DEFAULT_ALLOWED_LISTEN_PORTS,
     )
+    allowed_udp = _parse_int_set(
+        os.environ.get("AGENTWALL_SENTINEL_ALLOWED_UDP_PORTS"),
+        DEFAULT_ALLOWED_UDP_PORTS,
+    )
     allowed_egress = _parse_int_set(
         os.environ.get("AGENTWALL_SENTINEL_ALLOWED_EGRESS_PORTS"),
         DEFAULT_ALLOWED_EGRESS_PORTS,
     )
-    watched_procs = _parse_str_set(
+    allowed_local_in = _parse_int_set(
+        os.environ.get("AGENTWALL_SENTINEL_ALLOWED_LOCAL_PORTS"),
+        DEFAULT_ALLOWED_LOCAL_INBOUND_PORTS,
+    )
+    allow_rfc1918 = os.environ.get("AGENTWALL_SENTINEL_ALLOW_RFC1918_EGRESS", "1") == "1"
+    watched_procs = _parse_str_tuple(
         os.environ.get("AGENTWALL_SENTINEL_WATCHED_PROCS"),
-        DEFAULT_WATCHED_PROCS,
+        DEFAULT_WATCHED_PROC_PREFIXES,
     )
 
     _, listen_out = _run_cmd(["ss", "-tulnpH"])
     _, egress_out = _run_cmd(["ss", "-tnpH", "state", "established"])
 
-    public_listeners = parse_public_listeners(listen_out, allowed_ports=allowed_listen)
-    suspicious_egress = parse_suspicious_egress(
-        egress_out, watched_procs=watched_procs, allowed_ports=allowed_egress
+    # Drop ambient capabilities immediately after socket inspection so alert helpers never inherit them
+    _drop_ambient_capabilities()
+
+    public_listeners = parse_public_listeners(
+        listen_out, allowed_ports=allowed_listen, allowed_udp_ports=allowed_udp
     )
-    defense = check_defense_health(service_name) if check_service else {"service": service_name, "active": True, "status": "skipped"}
+    suspicious_egress = parse_suspicious_egress(
+        egress_out,
+        watched_procs=watched_procs,
+        allowed_ports=allowed_egress,
+        allowed_local_ports=allowed_local_in,
+        allow_rfc1918_egress=allow_rfc1918,
+    )
+    defense = (
+        check_defense_health(service_name)
+        if check_service
+        else {"service": service_name, "active": True, "status": "skipped"}
+    )
 
     dispatcher = alerts or AlertDispatcher.from_env(
         cooldown_state_file=os.environ.get(
             "AGENTWALL_SENTINEL_COOLDOWN_FILE",
-            "/var/lib/agentwall/sentinel-cooldowns.json",
+            "/var/lib/agentwall-sentinel/cooldowns.json",
         )
     )
 
@@ -343,9 +430,11 @@ def run_sentinel(
         )
 
     for item in suspicious_egress:
+        # Dedupe by (process, peer_ip, peer_port) so ephemeral client ports never bypass cooldown
+        dedupe_target = f"{item['process']}:{item['peer_ip']}:{item['peer_port']}"
         dispatcher.dispatch(
             rule="sentinel_suspicious_egress",
-            ip=f"{item['process']}:{item['peer_addr']}",
+            ip=dedupe_target,
             severity="URGENT",
             title=f"Sentinel: suspicious egress by {item['process']}",
             message=item["reason"],

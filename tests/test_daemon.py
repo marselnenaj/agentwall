@@ -122,6 +122,8 @@ class TestSecurityGuardsAndZeroTOCTOUSSRF(unittest.TestCase):
             "https://192.168.1.1/internal",
             "https://100.64.1.2/tailscale",
             "https://[fd7a:115c:a1e0::1]/tailscale",
+            "https://[fec0::1]/sitelocal",
+            "https://[64:ff9b::127.0.0.1]/nat64",
             "https://user:pass@ntfy.sh/topic",
             "https://hooks.example.com/a\r\nX-Injected: 1",
             "",
@@ -207,6 +209,11 @@ class TestSecurityGuardsAndZeroTOCTOUSSRF(unittest.TestCase):
             rule="test", ip="198.51.100.1", severity="HIGH", title="t", message="m"
         )
         self.assertEqual(res["channels"]["ntfy_exec"], "error:relative_exec_path")
+
+    def test_lure_prefix_rejects_root_and_injection(self) -> None:
+        for bad in ("/", "//", "/bad\"quote/", "/../escape/"):
+            with self.assertRaises(ValueError, msg=f"Should reject lure_prefix {bad}"):
+                AgentWallConfig(db_path=":memory:", lure_prefix=bad).validate()
 
 
 class TestParanoidEngineRules(unittest.TestCase):
@@ -381,6 +388,44 @@ class TestParanoidEngineRules(unittest.TestCase):
         finally:
             eng_j.close()
 
+    def test_cross_site_img_subresource_does_not_ban_victim(self) -> None:
+        victim = "198.51.100.145"
+        res = self.engine.evaluate_request(
+            ip=victim,
+            method="GET",
+            path="/_ops/v2/s-test99/token-exchange",
+            headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "image"},
+        )
+        self.assertFalse(res["banned"])
+        self.assertTrue(res.get("blocked_only"))
+        self.assertIsNone(self.engine.is_banned(victim))
+
+        # Same lure via real API/navigation (not passive image) STILL bans 7 days!
+        res_real = self.engine.evaluate_request(
+            ip=victim,
+            method="GET",
+            path="/_ops/v2/s-test99/token-exchange",
+            headers={"Sec-Fetch-Site": "none", "Sec-Fetch-Dest": "document"},
+        )
+        self.assertTrue(res_real["banned"])
+        self.assertIsNotNone(self.engine.is_banned(victim))
+
+    def test_overlapping_prefixes_verify_correctly(self) -> None:
+        cfg_ov = AgentWallConfig(
+            db_path=":memory:",
+            hmac_secret=b"overlap-secret-32-bytes-minimum!",
+            canary_prefix="ak_live_",
+            canary_secondary_prefix="ak_live_v2_",
+        )
+        eng = AgentWallEngine(cfg_ov)
+        try:
+            t1 = eng.mint_canary_token("198.51.100.5", "ak_live_")
+            t2 = eng.mint_canary_token("198.51.100.5", "ak_live_v2_")
+            self.assertTrue(eng.verify_canary_token(t1))
+            self.assertTrue(eng.verify_canary_token(t2))
+        finally:
+            eng.close()
+
     def test_protected_ips_refused_even_on_verified_honeytoken(self) -> None:
         tok = self.engine.mint_canary_token("198.51.100.5")
         for ip in ("127.0.0.1", "::1", "10.0.0.8", "192.168.1.99", "100.64.5.6", "fd7a:115c:a1e0::9"):  # leak-guard:allow
@@ -442,7 +487,7 @@ class TestParanoidEngineRules(unittest.TestCase):
         panic_sh = repo_root / "cli" / "agentwall-panic.sh"
 
         # 1. Lockdown MUST refuse protected services (anti-self-lockout)
-        for protected in ("sshd", "ssh.service", "tailscaled", "auditd", "agentwall"):
+        for protected in ("sshd", "ssh.service", "ssh.socket", "tailscaled", "auditd", "agentwall", "ufw", "wg-quick@wg0"):
             proc = subprocess.run(
                 ["bash", str(panic_sh), "--lockdown", "--services", f"caddy,{protected}"],
                 capture_output=True,
@@ -482,6 +527,7 @@ class TestParanoidEngineRules(unittest.TestCase):
         self.assertEqual(p_rot.returncode, 0, p_rot.stderr)
         rotated = tmp_env.read_text(encoding="utf-8")
         self.assertIn("AGENTWALL_INTERNAL_TOKEN_PREVIOUS=initial_tok_001", rotated)
+        self.assertIn("AGENTWALL_LURE_PREFIX_PREVIOUS=/_ops/v2/s-old/", rotated)
         self.assertNotIn("AGENTWALL_INTERNAL_TOKEN=initial_tok_001", rotated)
         self.assertNotIn("AGENTWALL_LURE_PREFIX=/_ops/v2/s-old/", rotated)
         self.assertIn("AGENTWALL_HMAC_SECRET=initial_hmac_001", rotated)  # preserved unless --rotate-hmac
@@ -496,6 +542,7 @@ class TestParanoidEngineRules(unittest.TestCase):
         self.assertEqual(p_fin.returncode, 0, p_fin.stderr)
         finalized = tmp_env.read_text(encoding="utf-8")
         self.assertNotIn("AGENTWALL_INTERNAL_TOKEN_PREVIOUS=", finalized)
+        self.assertNotIn("AGENTWALL_LURE_PREFIX_PREVIOUS=", finalized)
 
         # 4. --verify-audit CLI passes on intact log, fails on tampered log
         self.engine.ban_ip(
@@ -712,10 +759,64 @@ class TestLiveLoopbackServer(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(k.startswith("x-agentwall-"), f"Leaky header: {k}")
         self.assertEqual(self.server.tarpit_active, 0)
 
+    async def test_slow_post_trap_rejected_immediately_and_duplicate_header_cannot_mask_token(self) -> None:
+        # 1. Slow-POST with Content-Length: 4096 and 0 body bytes sent -> immediate 413 without hanging!
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            writer.write(
+                f"POST /trap/.env HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AgentWall-Token: {self.token}\r\n"
+                "X-AgentWall-Client-IP: 198.51.100.160\r\nContent-Length: 4096\r\n\r\n".encode("ascii")
+            )
+            await writer.drain()
+            resp = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            self.assertIn(b"413 Payload Too Large", resp)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        # 2. Strict client_ip_header ignores spoofed CF-Connecting-IP when X-AgentWall-Client-IP is absent
+        st_sp, _, _ = await self._request(
+            "GET",
+            "/internal/check",
+            headers={
+                "X-AgentWall-Token": self.token,
+                "CF-Connecting-IP": "198.51.100.161",
+                "X-Original-URI": "/_ops/v2/s-live/export",
+            },
+        )
+        self.assertEqual(st_sp, 200)
+        self.assertIsNone(self.engine.is_banned("198.51.100.161"))
+
+        # 3. Duplicate Authorization headers cannot mask a verified honeytoken
+        tok = self.engine.mint_canary_token("198.51.100.162")
+        reader2, writer2 = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            writer2.write(
+                f"GET /internal/check HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AgentWall-Token: {self.token}\r\n"
+                f"X-AgentWall-Client-IP: 198.51.100.162\r\nX-Original-URI: /api/v1/me\r\n"
+                f"Authorization: Bearer {tok}\r\nAuthorization: Bearer benign_mask\r\n\r\n".encode("ascii")
+            )
+            await writer2.drain()
+            resp2 = await asyncio.wait_for(reader2.read(4096), timeout=2.0)
+            self.assertIn(b"403 Forbidden", resp2)
+            self.assertIsNotNone(self.engine.is_banned("198.51.100.162"))
+        finally:
+            writer2.close()
+            await writer2.wait_closed()
+
+        # 4. Compact banlist endpoint returns [ip, expires_at] pairs
+        st_c, _, body_c = await self._request(
+            "GET", "/internal/bans?format=compact", headers={"X-AgentWall-Token": self.token}
+        )
+        self.assertEqual(st_c, 200)
+        compact = json.loads(body_c)["bans"]
+        self.assertTrue(any(isinstance(x, list) and x[0] == "198.51.100.162" for x in compact))
+
     async def test_anti_smuggling_http_parser_rejects_te_and_duplicate_cl(self) -> None:
         for raw_payload in (
             b"POST /internal/telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
             b"POST /internal/telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AgentWall-Client-IP : 1.2.3.4\r\n\r\n",
         ):
             reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
             try:
@@ -727,6 +828,109 @@ class TestLiveLoopbackServer(unittest.IsolatedAsyncioTestCase):
             finally:
                 writer.close()
                 await writer.wait_closed()
+
+    async def test_round2_hardening_invariants(self) -> None:
+        # 1. H-2: Repeated hits to the same 404 path stay O(1) bounded in RAM
+        spammer = "198.51.100.210"
+        for i in range(250):
+            self.engine.evaluate_request(
+                ip=spammer, method="GET", path="/same-missing-path", status=404, now=5000.0 + i * 0.01
+            )
+        win = self.engine._windows[spammer]
+        self.assertEqual(len(win.error_paths), 1)
+        self.assertEqual(len(win.slow_error_paths), 1)
+        self.assertIsNone(self.engine.is_banned(spammer))
+
+        # 2. H-3 & H-4: Cross-site GET/HEAD (iframe/empty/document) blocks 403 without banning,
+        #    NEVER allows spoofed Sec-Fetch-Site to bypass POST/TRACE exploit detection!
+        victim = "198.51.100.211"
+        tok = self.engine.mint_canary_token("198.51.100.212")
+        for dest in ("image", "iframe", "empty", "document"):
+            res = self.engine.evaluate_request(
+                ip=victim,
+                method="GET",
+                path=f"/?k={tok}",
+                headers={"sec-fetch-site": "cross-site", "sec-fetch-dest": dest},
+            )
+            self.assertFalse(res["banned"])
+            self.assertTrue(res.get("blocked_only"))
+            self.assertIsNone(self.engine.is_banned(victim))
+
+        # Cross-site GET exploit -> blocked_only 403 (NOT passed through 200 OK!)
+        st_sqli, _, _ = await self._request(
+            "GET",
+            "/internal/check",
+            headers={
+                "X-AgentWall-Token": self.token,
+                "X-AgentWall-Client-IP": victim,
+                "X-Original-URI": "/search?q=1+union+select+1,2",
+                "X-Original-Method": "GET",
+                "Sec-Fetch-Site": "cross-site",
+                "Sec-Fetch-Dest": "image",
+            },
+        )
+        self.assertEqual(st_sqli, 403)
+        self.assertIsNone(self.engine.is_banned(victim))
+
+        # Spoofed Sec-Fetch-Site on POST exploit MUST STILL score & ban!
+        attacker_sqli = "198.51.100.213"
+        for _ in range(3):
+            self.engine.evaluate_request(
+                ip=attacker_sqli,
+                method="POST",
+                path="/api/login?q=../../etc/passwd",
+                headers={"sec-fetch-site": "cross-site", "sec-fetch-dest": "image"},
+            )
+        self.assertIsNotNone(self.engine.is_banned(attacker_sqli))
+
+        # 3. M-1: 20 dummy tokens in query string CANNOT blind an Authorization honeytoken
+        attacker_pad = "198.51.100.214"
+        dummies = "&".join(f"d{i}=ak_live_{i:032x}" for i in range(20))
+        res_pad = self.engine.evaluate_request(
+            ip=attacker_pad,
+            method="GET",
+            path=f"/api/v1/items?{dummies}",
+            headers={"authorization": f"Bearer {tok}"},
+        )
+        self.assertTrue(res_pad["banned"])
+
+        # 4. L-3: HEAD on /trap/.env and /trap/tarpit returns ZERO body bytes (RFC 9110)
+        for trap_path in ("/trap/.env", "/trap/tarpit"):
+            st_h, _, body_h = await self._request(
+                "HEAD",
+                trap_path,
+                headers={
+                    "X-AgentWall-Token": self.token,
+                    "X-AgentWall-Client-IP": "198.51.100.215",
+                },
+            )
+            self.assertEqual(st_h, 200)
+            self.assertEqual(body_h, b"")
+
+        # 5. Round 3 H-1 & L-2: Auth-header honeytoken telemetry with sec_fetch_site=cross-site MUST STILL ban!
+        attacker_cs = "198.51.100.216"
+        st_tel, _, body_tel = await self._request(
+            "POST",
+            "/internal/telemetry",
+            headers={"X-AgentWall-Token": self.token, "Content-Type": "application/json"},
+            body=json.dumps({
+                "ip": attacker_cs,
+                "method": "GET",
+                "path": "/api/v1/profile",
+                "status": 403,
+                "canary_token": tok,
+                "canary_token_via_header": True,
+                "sec_fetch_site": "cross-site",
+                "sec_fetch_dest": "image",
+            }).encode("utf-8"),
+        )
+        self.assertEqual(st_tel, 200)
+        self.assertTrue(json.loads(body_tel)["banned"])
+        self.assertIsNotNone(self.engine.is_banned(attacker_cs))
+
+        # Protected link-local / unspecified IPs in daemon.py
+        for prot in ("169.254.169.254", "0.0.0.0", "::"):
+            self.assertTrue(is_protected_ip(prot))
 
 
 if __name__ == "__main__":

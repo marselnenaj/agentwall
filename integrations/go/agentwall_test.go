@@ -26,6 +26,9 @@ func TestLoopbackGuardAndHoneytokenZeroFP(t *testing.T) {
 	if _, err := NewClient(Config{BaseURL: "http://169.254.169.254"}); err == nil {
 		t.Fatal("expected metadata IP to be rejected")
 	}
+	if _, err := NewClient(Config{BaseURL: "http://127.evil.com:8899"}); err == nil {
+		t.Fatal("expected 127.evil.com SSRF bypass to be rejected")
+	}
 
 	secret := []byte("go-unit-test-hmac-secret-32bytes")
 	c, err := NewClient(Config{
@@ -116,4 +119,32 @@ func TestMiddlewareSyncAndEnforcement(t *testing.T) {
 	if !c.IsBanned("203.0.113.11") {
 		t.Fatal("expected honeytoken offender to be banned in RAM")
 	}
+
+	// 3. Reverse-proxy self-DoS immunity: honeytoken from 127.0.0.1 must NOT ban 127.0.0.1
+	reqLoop := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	reqLoop.RemoteAddr = "127.0.0.1:54321"
+	reqLoop.Header.Set("Authorization", "Bearer "+mintGoTestToken(secret, "sk_live_", "deadbeef"))
+	recLoop := httptest.NewRecorder()
+	handler.ServeHTTP(recLoop, reqLoop)
+	if recLoop.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for honeytoken, got %d", recLoop.Code)
+	}
+	if c.IsBanned("127.0.0.1") {
+		t.Fatal("127.0.0.1 must NEVER be banned in local RAM")
+	}
+
+	// 4. statusRecorder implements Unwrap() for SSE/WebSockets
+	recBase := httptest.NewRecorder()
+	sr := &statusRecorder{ResponseWriter: recBase}
+	if sr.Unwrap() != recBase {
+		t.Fatal("statusRecorder.Unwrap() must return underlying ResponseWriter")
+	}
+
+	// 5. Round 4 L-1: 0.0.0.0/8 and :: are protected; Close() exits cleanly
+	for _, prot := range []string{"0.0.0.0", "0.1.2.3", "::", "169.254.169.254"} {
+		if !IsProtectedIP(prot) {
+			t.Fatalf("expected %s to be protected", prot)
+		}
+	}
+	c.Close()
 }

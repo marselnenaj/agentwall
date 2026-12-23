@@ -112,5 +112,23 @@ describe("AgentWall Cloudflare Worker (zero-VPS edge edition)", () => {
     assert.equal(rAuth.status, 401);
     const authDoc = await rAuth.json();
     assert.equal(authDoc.stage, "2/3");
+
+    // 6. Cross-site <img>/<iframe>/fetch(no-cors) pointing to lure URL returns 403 WITHOUT banning victim IP in KV!
+    for (const dest of ["image", "iframe", "empty", "document"]) {
+      const rCross = await worker.fetch(
+        new Request(`https://app.example.com${lurePrefix}verify?step=2`, {
+          headers: {
+            "cf-connecting-ip": "203.0.113.99",
+            "sec-fetch-site": "cross-site",
+            "sec-fetch-dest": dest,
+          },
+        }),
+        env,
+        ctx
+      );
+      assert.equal(rCross.status, 403);
+    }
+    await Promise.all(pending);
+    assert.equal(kv.store.get("ban:203.0.113.99"), undefined);
   });
 });

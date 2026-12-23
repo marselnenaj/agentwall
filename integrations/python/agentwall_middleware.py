@@ -1,41 +1,63 @@
 """AgentWall zero-dependency Python ASGI middleware (FastAPI, Starlette, Quart, Django ASGI).
 
-Features:
-- Strict loopback-only SSRF guard (rejects non-loopback base_url by default)
-- Sub-0.01ms O(1) in-RAM ban cache with background daemon sync
-- Fail-open design (daemon outage never disrupts live API traffic)
-- Constant-time HMAC-SHA256 stealth honeytoken verification (0% FP on real keys)
-- Zero-PII error/auth status telemetry (strips query strings & credentials)
-
-Usage (FastAPI / Starlette):
-    from agentwall_middleware import AgentWallASGIMiddleware
-
-    app.add_middleware(
-        AgentWallASGIMiddleware,
-        base_url="http://127.0.0.1:8899",
-        internal_token=os.environ["AGENTWALL_INTERNAL_TOKEN"],
-        hmac_secret=os.environ["AGENTWALL_HMAC_SECRET"],
-        canary_prefixes=("ak_live_", "sk_live_"),
-    )
+Security invariants:
+- Strict loopback-only SSRF guard (exact ipaddress.is_loopback; rejects 127.evil.com!)
+- Disables HTTP 3xx redirects on all daemon calls
+- Protects loopback, RFC1918, link-local, CGNAT, and Tailscale IPs from local self-banning
+- Thread-safe O(1) in-RAM ban cache with compact sync (supports 50k bans well under 16 MiB)
+- Bounded batched 4xx telemetry worker (prevents ThreadPoolExecutor exhaustion under 404 floods)
+- Scans ALL duplicate headers with bounded candidate verification (prevents CPU DoS & masking)
 """
 
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import re
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Callable
+
+LOG = logging.getLogger("agentwall.asgi")
 
 DEFAULT_CANARY_PREFIXES = ("ak_live_", "sk_live_")
 TOKEN_SALT_HEX_LEN = 8
 TOKEN_TAG_HEX_LEN = 24
 TOKEN_BODY_HEX_LEN = TOKEN_SALT_HEX_LEN + TOKEN_TAG_HEX_LEN
+MAX_TOKEN_CANDIDATES = 16
+MAX_TOKEN_SCAN_BYTES = 4096
+MAX_TELEMETRY_QUEUE = 500
+MAX_BANS_RESPONSE_BYTES = 16 * 1024 * 1024
+
+_PROTECTED_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirects disabled ({msg})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def normalize_ip(raw: str | None) -> str:
@@ -55,6 +77,15 @@ def normalize_ip(raw: str | None) -> str:
     return str(ip)
 
 
+def is_protected_ip(raw: str | None) -> bool:
+    """Return True if IP is loopback/private/CGNAT/Tailscale/invalid (never locally ban)."""
+    canon = normalize_ip(raw)
+    if not canon:
+        return True
+    ip = ipaddress.ip_address(canon)
+    return any(ip.version == net.version and ip in net for net in _PROTECTED_NETS)
+
+
 def validate_loopback_base_url(base_url: str, *, allow_non_loopback: bool = False) -> str:
     parsed = urllib.parse.urlsplit(base_url.strip())
     if parsed.scheme not in {"http", "https"}:
@@ -62,7 +93,12 @@ def validate_loopback_base_url(base_url: str, *, allow_non_loopback: bool = Fals
     if parsed.username or parsed.password:
         raise ValueError("AgentWall base_url must not contain credentials")
     host = (parsed.hostname or "").lower()
-    is_loopback = host in {"127.0.0.1", "localhost", "::1"} or host.startswith("127.")
+    is_loopback = host == "localhost"
+    if not is_loopback:
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = False
     if not allow_non_loopback and not is_loopback:
         raise ValueError(f"Refusing non-loopback AgentWall base_url: {host!r}")
     return f"{parsed.scheme}://{parsed.netloc}"
@@ -81,11 +117,11 @@ def verify_honeytoken(
             continue
         body = candidate[len(prefix) :]
         if len(body) != TOKEN_BODY_HEX_LEN:
-            return False
+            continue
         try:
             int(body, 16)
         except ValueError:
-            return False
+            continue
         salt = body[:TOKEN_SALT_HEX_LEN]
         tag = body[TOKEN_SALT_HEX_LEN:]
         expected = hmac.new(
@@ -93,7 +129,8 @@ def verify_honeytoken(
             f"v2:verify:{prefix}:{salt}".encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()[:TOKEN_TAG_HEX_LEN]
-        return hmac.compare_digest(tag, expected)
+        if hmac.compare_digest(tag, expected):
+            return True
     return False
 
 
@@ -109,6 +146,7 @@ class AgentWallASGIMiddleware:
         hmac_secret: str | bytes = b"",
         canary_prefixes: tuple[str, ...] = DEFAULT_CANARY_PREFIXES,
         sync_interval_sec: float = 5.0,
+        flush_interval_sec: float = 0.5,
         timeout_sec: float = 1.5,
         allow_non_loopback: bool = False,
         get_client_ip: Callable[[dict[str, Any]], str] | None = None,
@@ -119,77 +157,143 @@ class AgentWallASGIMiddleware:
         self.hmac_secret = hmac_secret.encode("utf-8") if isinstance(hmac_secret, str) else hmac_secret
         self.canary_prefixes = tuple(canary_prefixes)
         self.sync_interval_sec = max(1.0, float(sync_interval_sec))
+        self.flush_interval_sec = max(0.1, float(flush_interval_sec))
         self.timeout_sec = max(0.1, float(timeout_sec))
         self._get_client_ip = get_client_ip
 
-        escaped = "|".join(re.escape(p) for p in self.canary_prefixes)
-        self._token_re = re.compile(rf"(?:{escaped})[0-9a-f]{{{TOKEN_BODY_HEX_LEN}}}") if escaped else None
+        sorted_prefixes = sorted(self.canary_prefixes, key=len, reverse=True)
+        escaped = "|".join(re.escape(p) for p in sorted_prefixes)
+        self._token_re = (
+            re.compile(rf"(?<![A-Za-z0-9_])(?:{escaped})[0-9a-f]{{{TOKEN_BODY_HEX_LEN}}}(?![0-9a-fA-F])")
+            if escaped
+            else None
+        )
 
+        self._lock = threading.Lock()
         self._bans: dict[str, float] = {}
         self._last_sync: float = 0.0
         self._sync_in_flight = False
+        self._telemetry_queue: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_TELEMETRY_QUEUE)
+        self._flush_task: asyncio.Task[Any] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _track_task(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     def is_banned(self, ip: str, now: float | None = None) -> bool:
         canon = normalize_ip(ip)
-        if not canon:
-            return False
-        exp = self._bans.get(canon)
-        if exp is None:
+        if not canon or is_protected_ip(canon):
             return False
         ts = time.time() if now is None else now
-        if exp <= ts:
-            self._bans.pop(canon, None)
-            return False
-        return True
+        with self._lock:
+            exp = self._bans.get(canon)
+            if exp is None:
+                return False
+            if exp <= ts:
+                self._bans.pop(canon, None)
+                return False
+            return True
 
-    def detect_verified_honeytoken(self, scope: dict[str, Any]) -> str | None:
-        if not self.hmac_secret or not self._token_re:
+    def _scan_values(self, values: list[str]) -> str | None:
+        if not self._token_re:
             return None
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
-        qs = scope.get("query_string", b"").decode("latin-1", errors="ignore")
-        path = scope.get("path", "/")
-        candidates = (
-            f"{path}?{qs}" if qs else path,
-            headers.get("authorization", ""),
-            headers.get("x-api-key", ""),
-            headers.get("x-auth-token", ""),
-            headers.get("cookie", ""),
-        )
-        for val in candidates:
+        seen: set[str] = set()
+        checked = 0
+        for val in values:
             if not val:
                 continue
-            for tok in self._token_re.findall(val):
+            for tok in self._token_re.findall(val[:MAX_TOKEN_SCAN_BYTES]):
+                if tok in seen:
+                    continue
+                seen.add(tok)
+                if checked >= MAX_TOKEN_CANDIDATES:
+                    return None
+                checked += 1
                 if verify_honeytoken(tok, hmac_secret=self.hmac_secret, prefixes=self.canary_prefixes):
                     return tok
         return None
 
+    def _detect_verified_honeytoken_with_source(self, scope: dict[str, Any]) -> tuple[str, bool] | None:
+        if not self.hmac_secret or not self._token_re:
+            return None
+        auth_hdrs = {b"authorization", b"proxy-authorization", b"x-api-key", b"x-auth-token"}
+        url_hdrs = {b"cookie", b"referer"}
+        auth_vals: list[str] = []
+        url_vals: list[str] = []
+        for raw_k, raw_v in scope.get("headers", []):
+            low_k = raw_k.lower()
+            if low_k in auth_hdrs:
+                auth_vals.append(raw_v.decode("latin-1", errors="ignore"))
+            elif low_k in url_hdrs:
+                url_vals.append(raw_v.decode("latin-1", errors="ignore"))
+
+        # Scan unforgeable auth headers FIRST with dedicated budget
+        tok = self._scan_values(auth_vals)
+        if tok:
+            return tok, True
+
+        qs = scope.get("query_string", b"").decode("latin-1", errors="ignore")
+        path = scope.get("path", "/")
+        url_vals.insert(0, f"{path}?{qs}" if qs else path)
+        tok = self._scan_values(url_vals)
+        if tok:
+            return tok, False
+        return None
+
+    def detect_verified_honeytoken(self, scope: dict[str, Any]) -> str | None:
+        res = self._detect_verified_honeytoken_with_source(scope)
+        return res[0] if res else None
+
+    @staticmethod
+    def _get_sec_fetch(scope: dict[str, Any]) -> tuple[str, str]:
+        site = ""
+        dest = ""
+        for raw_k, raw_v in scope.get("headers", []):
+            low = raw_k.lower()
+            if low == b"sec-fetch-site":
+                site = raw_v.decode("latin-1", errors="ignore").strip().lower()
+            elif low == b"sec-fetch-dest":
+                dest = raw_v.decode("latin-1", errors="ignore").strip().lower()
+        return site, dest
+
     def _sync_bans_blocking(self) -> bool:
         req = urllib.request.Request(
-            f"{self.base_url}/internal/bans",
+            f"{self.base_url}/internal/bans?format=compact",
             headers={"X-AgentWall-Token": self.internal_token, "Accept": "application/json"},
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_sec) as resp:
                 if resp.status != 200:
                     return False
-                data = json.loads(resp.read(1_048_576).decode("utf-8"))
+                data = json.loads(resp.read(MAX_BANS_RESPONSE_BYTES).decode("utf-8"))
                 now = time.time()
                 next_bans: dict[str, float] = {}
                 for item in data.get("bans", []):
-                    canon = normalize_ip(item.get("ip"))
-                    exp = float(item.get("expires_at", 0))
-                    if canon and exp > now:
+                    if isinstance(item, list) and len(item) >= 2:
+                        canon = normalize_ip(str(item[0]))
+                        exp = float(item[1])
+                    elif isinstance(item, dict):
+                        canon = normalize_ip(item.get("ip"))
+                        exp = float(item.get("expires_at", 0))
+                    else:
+                        continue
+                    if canon and not is_protected_ip(canon) and exp > now:
                         next_bans[canon] = exp
-                self._bans = next_bans
+                with self._lock:
+                    self._bans = next_bans
                 return True
-        except Exception:
+        except Exception as exc:
+            LOG.debug("AgentWall ban sync failed (fail-open): %s", exc)
             return False
 
-    def _report_telemetry_blocking(self, payload: dict[str, Any]) -> None:
+    def _post_telemetry_batch_blocking(self, events: list[dict[str, Any]]) -> None:
+        if not events:
+            return
         req = urllib.request.Request(
             f"{self.base_url}/internal/telemetry",
-            data=json.dumps(payload).encode("utf-8"),
+            data=json.dumps({"events": events}).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "X-AgentWall-Token": self.internal_token,
@@ -197,13 +301,16 @@ class AgentWallASGIMiddleware:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_sec) as resp:
                 if resp.status == 200:
-                    res = json.loads(resp.read(65536).decode("utf-8"))
-                    if res.get("banned") and res.get("expires_at") and payload.get("ip"):
-                        self._bans[payload["ip"]] = float(res["expires_at"])
-        except Exception:
-            pass
+                    res = json.loads(resp.read(262144).decode("utf-8"))
+                    for r in res.get("results", []):
+                        ip = normalize_ip(r.get("ip")) if isinstance(r, dict) else ""
+                        if isinstance(r, dict) and r.get("banned") and r.get("expires_at") and ip and not is_protected_ip(ip):
+                            with self._lock:
+                                self._bans[ip] = float(r["expires_at"])
+        except Exception as exc:
+            LOG.debug("AgentWall telemetry flush failed (fail-open): %s", exc)
 
     async def sync_bans(self) -> bool:
         if self._sync_in_flight:
@@ -215,6 +322,25 @@ class AgentWallASGIMiddleware:
             return ok
         finally:
             self._sync_in_flight = False
+
+    def _enqueue_telemetry(self, payload: dict[str, Any], *, immediate: bool = False) -> None:
+        ip = payload.get("ip", "")
+        if not ip or is_protected_ip(ip):
+            return
+        self._telemetry_queue.append(payload)
+        if self._flush_task is None or self._flush_task.done():
+            self._flush_task = asyncio.create_task(self._flush_telemetry_loop(delay=0.0 if immediate else self.flush_interval_sec))
+            self._track_task(self._flush_task)
+
+    async def _flush_telemetry_loop(self, *, delay: float | None = None) -> None:
+        wait = self.flush_interval_sec if delay is None else delay
+        if wait > 0:
+            await asyncio.sleep(wait)
+        while self._telemetry_queue:
+            batch: list[dict[str, Any]] = []
+            while self._telemetry_queue and len(batch) < 100:
+                batch.append(self._telemetry_queue.popleft())
+            await asyncio.to_thread(self._post_telemetry_batch_blocking, batch)
 
     def _extract_ip(self, scope: dict[str, Any]) -> str:
         if self._get_client_ip is not None:
@@ -244,25 +370,36 @@ class AgentWallASGIMiddleware:
 
         now = time.time()
         if now - self._last_sync >= self.sync_interval_sec and not self._sync_in_flight:
-            asyncio.create_task(self.sync_bans())
+            self._track_task(asyncio.create_task(self.sync_bans()))
 
         ip = self._extract_ip(scope)
         if self.is_banned(ip, now=now):
             await self._send_403(send)
             return
 
-        verified_tok = self.detect_verified_honeytoken(scope)
-        if verified_tok:
-            if ip:
-                self._bans[ip] = now + 7 * 86400
-            payload = {
-                "ip": ip,
-                "method": str(scope.get("method", "GET")).upper(),
-                "path": str(scope.get("path", "/"))[:256],
-                "status": 403,
-                "canary_token": verified_tok,
-            }
-            asyncio.create_task(asyncio.to_thread(self._report_telemetry_blocking, payload))
+        hit = self._detect_verified_honeytoken_with_source(scope)
+        if hit:
+            verified_tok, via_auth_header = hit
+            method = str(scope.get("method", "GET")).upper()
+            sec_site, sec_dest = self._get_sec_fetch(scope)
+            cross_site_get_head = method in {"GET", "HEAD"} and sec_site == "cross-site"
+            if (not cross_site_get_head or via_auth_header) and ip and not is_protected_ip(ip):
+                with self._lock:
+                    self._bans[ip] = now + 7 * 86400
+                payload: dict[str, Any] = {
+                    "ip": ip,
+                    "method": method,
+                    "path": str(scope.get("path", "/"))[:256],
+                    "status": 403,
+                    "canary_token": verified_tok,
+                    "canary_token_via_header": via_auth_header,
+                }
+                if sec_site:
+                    payload["sec_fetch_site"] = sec_site
+                if sec_dest:
+                    payload["sec_fetch_dest"] = sec_dest
+                # Use bounded telemetry queue with immediate flush (fast ban propagation, zero thread explosion)
+                self._enqueue_telemetry(payload, immediate=True)
             await self._send_403(send)
             return
 
@@ -276,11 +413,16 @@ class AgentWallASGIMiddleware:
         await self.app(scope, receive, wrapped_send)
 
         code = status_holder["code"]
-        if 400 <= code < 500 and ip:
-            payload = {
+        if 400 <= code < 500 and ip and not is_protected_ip(ip):
+            sec_site, sec_dest = self._get_sec_fetch(scope)
+            ev: dict[str, Any] = {
                 "ip": ip,
                 "method": str(scope.get("method", "GET")).upper(),
                 "path": str(scope.get("path", "/"))[:256],
                 "status": code,
             }
-            asyncio.create_task(asyncio.to_thread(self._report_telemetry_blocking, payload))
+            if sec_site:
+                ev["sec_fetch_site"] = sec_site
+            if sec_dest:
+                ev["sec_fetch_dest"] = sec_dest
+            self._enqueue_telemetry(ev)

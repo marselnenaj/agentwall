@@ -1,57 +1,113 @@
 # AgentWall Traefik v3 / Coolify / Dokploy dynamic configuration snippet
 #
-# Place in your Traefik dynamic config directory (e.g. /etc/traefik/dynamic/agentwall.yml)
-# and attach the `agentwall-check@file` middleware to your app routers.
-#
-# Notes:
-# - Replace `REPLACE_WITH_AGENTWALL_INTERNAL_TOKEN` with AGENTWALL_INTERNAL_TOKEN
-#   from /etc/agentwall/agentwall.env.
-# - Replace `/_ops/v2` with your unique AGENTWALL_LURE_PREFIX.
-# - If Traefik runs inside Docker while AgentWall runs on host loopback, bind AgentWall
-#   to the Docker bridge gateway or run both inside the same internal Docker network
-#   (never expose port 8899 publicly).
+# SECURITY NOTES (read before enabling):
+#   1. Replace `REPLACE_WITH_AGENTWALL_INTERNAL_TOKEN` with AGENTWALL_INTERNAL_TOKEN
+#      from /etc/agentwall/agentwall.env (keep this file mode 0640 root:traefik).
+#   2. Replace `/_ops/v2` with your unique AGENTWALL_LURE_PREFIX.
+#   3. ALWAYS attach `agentwall-direct-chain@file` (or `agentwall-cloudflare-chain@file`
+#      behind a zero-open-port Cloudflare Tunnel) to your app routers. Both chains:
+#        a) strip spoofable client IP headers and inject X-AgentWall-Token,
+#        b) call `/internal/check` with `trustForwardHeader: false` so Traefik computes
+#           X-Forwarded-For / X-Forwarded-Uri / X-Forwarded-Method from the real request,
+#        c) strip X-AgentWall-Token immediately afterward so the secret NEVER leaks to
+#           downstream application servers, logs, or APM traces.
+#   4. On direct origins (no Cloudflare), set AGENTWALL_CLIENT_IP_HEADER=auto in AgentWall
+#      so Traefik's trusted rightmost X-Forwarded-For is used, and NEVER forward CF-Connecting-IP.
+#   5. On zero-open-port Cloudflare Tunnel origins ONLY, attach `agentwall-cloudflare-chain@file`
+#      and set AGENTWALL_CLIENT_IP_HEADER=cf-connecting-ip.
+#   6. Note: Traefik `forwardAuth` is fail-closed if the AgentWall daemon is down.
+#      Keep AgentWall running under systemd Restart=always or Docker restart: unless-stopped.
 
 http:
   middlewares:
+    # Step 1 (Direct Origin): strip spoofable client IP headers and inject X-AgentWall-Token
+    agentwall-direct-headers:
+      headers:
+        customRequestHeaders:
+          X-AgentWall-Token: "REPLACE_WITH_AGENTWALL_INTERNAL_TOKEN"
+          X-AgentWall-Client-IP: ""
+          CF-Connecting-IP: ""
+          X-Real-IP: ""
+
+    # Step 1 (Cloudflare Tunnel ONLY): strip X-AgentWall-Client-IP/X-Real-IP, keep CF-Connecting-IP
+    agentwall-cf-headers:
+      headers:
+        customRequestHeaders:
+          X-AgentWall-Token: "REPLACE_WITH_AGENTWALL_INTERNAL_TOKEN"
+          X-AgentWall-Client-IP: ""
+          X-Real-IP: ""
+
+    # Step 2a (Direct Origin): ForwardAuth with trustForwardHeader=false (prevents XFF/URI/Method spoofing)
     agentwall-check:
       forwardAuth:
         address: "http://127.0.0.1:8899/internal/check"
-        trustForwardHeader: true
+        trustForwardHeader: false
         authRequestHeaders:
+          - "X-AgentWall-Token"
           - "Authorization"
+          - "Proxy-Authorization"
           - "X-API-Key"
           - "X-Auth-Token"
           - "Cookie"
+          - "Sec-Fetch-Site"
+          - "Sec-Fetch-Dest"
+
+    # Step 2b (Cloudflare Tunnel ONLY): ForwardAuth forwarding CF-Connecting-IP safely
+    agentwall-check-cf:
+      forwardAuth:
+        address: "http://127.0.0.1:8899/internal/check"
+        trustForwardHeader: false
+        authRequestHeaders:
+          - "X-AgentWall-Token"
           - "CF-Connecting-IP"
-          - "X-Real-IP"
-          - "X-Forwarded-For"
-          - "X-Forwarded-Uri"
-          - "X-Forwarded-Method"
-        # Inject internal token via a companion headers middleware or reverse proxy;
-        # when using Traefik alone on loopback, either set AGENTWALL_CHECK_ALLOW_UNAUTH=1
-        # (strictly loopback-only) or pass the token in a custom request header plugin.
+          - "Authorization"
+          - "Proxy-Authorization"
+          - "X-API-Key"
+          - "X-Auth-Token"
+          - "Cookie"
+          - "Sec-Fetch-Site"
+          - "Sec-Fetch-Dest"
+
+    # Step 3: Strip X-AgentWall-Token BEFORE forwarding authorized traffic to your backend app
+    agentwall-strip-token:
+      headers:
+        customRequestHeaders:
+          X-AgentWall-Token: ""
+
+    # Composed middleware chains (attach ONE of these to your app routers):
+    agentwall-direct-chain:
+      chain:
+        middlewares:
+          - agentwall-direct-headers
+          - agentwall-check
+          - agentwall-strip-token
+
+    agentwall-cloudflare-chain:
+      chain:
+        middlewares:
+          - agentwall-cf-headers
+          - agentwall-check-cf
+          - agentwall-strip-token
 
     agentwall-trap-prefix:
       addPrefix:
         prefix: "/trap"
 
-    agentwall-trap-headers:
-      headers:
-        customRequestHeaders:
-          X-AgentWall-Token: "REPLACE_WITH_AGENTWALL_INTERNAL_TOKEN"
+    # Drop request bodies on trap routes (defeats slow-POST DoS)
+    agentwall-trap-nobody:
+      buffering:
+        maxRequestBodyBytes: 1
 
   routers:
     agentwall-canaries:
-      # High priority so dead recon paths & custom lure path hit AgentWall before your app
       priority: 1000
+      # Case-insensitive regex matching for dead recon paths & custom lure prefix
       rule: >-
-        Path(`/.env`, `/.env.local`, `/.env.production`, `/.git/config`, `/.git/HEAD`,
-        `/.aws/credentials`, `/actuator/env`, `/actuator/heapdump`, `/api/debug/config`,
-        `/admin/backup.sql`, `/backup.sql`, `/db.sql`, `/swagger-internal.json`,
-        `/wp-login.php`, `/xmlrpc.php`, `/phpinfo.php`, `/server-status`)
-        || PathPrefix(`/_ops/v2`)
+        PathRegexp(`(?i)^/(?:\.env(?:\.local|\.production)?|\.git/(?:config|head)|\.aws/credentials|actuator/(?:env|heapdump)|api/debug/config|admin/backup\.sql|backup\.sql|db\.sql|swagger-internal\.json|wp-login\.php|xmlrpc\.php|phpinfo\.php|server-status|_ops/v2(?:/.*)?)$`)
       middlewares:
-        - agentwall-trap-headers
+        # Switch to agentwall-cf-headers when behind a zero-open-port Cloudflare Tunnel
+        - agentwall-direct-headers
+        - agentwall-trap-nobody
         - agentwall-trap-prefix
       service: agentwall-daemon
 

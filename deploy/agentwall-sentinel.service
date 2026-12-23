@@ -5,16 +5,18 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-User=root
+# Runs as a dedicated unprivileged user with minimal ambient capabilities to read socket owners.
+# Reads ONLY /etc/agentwall/sentinel.env (never receives daemon HMAC/internal/Cloudflare secrets).
+User=agentwall-sentinel
+Group=agentwall-sentinel
 WorkingDirectory=/opt/agentwall
-EnvironmentFile=-/etc/agentwall/agentwall.env
+# Defaults BEFORE EnvironmentFile so /etc/agentwall/sentinel.env overrides cleanly
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=AGENTWALL_SENTINEL_COOLDOWN_FILE=/var/lib/agentwall-sentinel/cooldowns.json
+EnvironmentFile=-/etc/agentwall/sentinel.env
 ExecStart=/usr/bin/python3 -m agentwall.sentinel
 
-# Note: `ss -tulnpH` and `ss -tnpH` require CAP_NET_ADMIN / CAP_DAC_READ_SEARCH
-# to resolve socket-owning process names across all UIDs.
 StateDirectory=agentwall-sentinel
 StateDirectoryMode=0700
 UMask=0077
@@ -34,7 +36,8 @@ MemoryDenyWriteExecute=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
 SystemCallFilter=@system-service

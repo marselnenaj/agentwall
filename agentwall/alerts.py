@@ -4,14 +4,14 @@ Zero external dependencies (Python 3.10+ stdlib only).
 Every outbound HTTP alert channel enforces:
 - HTTPS scheme only (TLS 1.2+ with strict certificate & hostname verification)
 - No embedded URL credentials
-- Single DNS resolution + literal IP verification blocking loopback, RFC1918,
-  link-local (cloud metadata 169.254.169.254), CGNAT, multicast, reserved,
-  and unspecified ranges
-- Socket connection pinned directly to the validated IP (eliminates DNS
-  rebinding TOCTOU completely; TLS SNI & cert verification use original host)
+- Single DNS resolution + literal IP verification blocking non-global, loopback,
+  RFC1918, link-local (cloud metadata 169.254.169.254), CGNAT, Tailscale ULA,
+  NAT64, Teredo, 6to4, site-local, multicast, reserved, and unspecified ranges
+- Socket connection pinned directly to validated IP(s) (eliminates DNS rebinding TOCTOU;
+  falls back across validated dual-stack IPs on connect OSError)
 - Zero redirects (any 3xx fails closed)
-- Strict socket timeouts & bounded response reads
-- Per-(rule, ip) cooldown deduplication
+- Strict socket timeouts, bounded response reads, non-2xx error logging
+- Thread-safe, O_NOFOLLOW|O_EXCL symlink-safe CooldownTracker
 """
 
 from __future__ import annotations
@@ -21,10 +21,13 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import shlex
 import socket
 import ssl
+import stat
 import subprocess
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -36,6 +39,14 @@ LOG = logging.getLogger("agentwall.alerts")
 
 CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 TAILSCALE_ULA_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_EXTRA_FORBIDDEN_V6 = (
+    TAILSCALE_ULA_NET,
+    ipaddress.ip_network("fec0::/10"),      # deprecated site-local
+    ipaddress.ip_network("64:ff9b::/96"),   # NAT64 well-known prefix
+    ipaddress.ip_network("64:ff9b:1::/48"), # NAT64 local-use prefix
+    ipaddress.ip_network("2002::/16"),      # 6to4
+    ipaddress.ip_network("2001::/32"),      # Teredo
+)
 
 DEFAULT_TIMEOUT_SEC = 5.0
 DEFAULT_COOLDOWN_SEC = 300.0
@@ -59,7 +70,7 @@ class RedirectBlockedError(RuntimeError):
 
 
 def is_forbidden_outbound_ip(ip_str: str) -> bool:
-    """Return True if an IP is loopback, private, link-local, CGNAT, multicast, or reserved."""
+    """Return True if an IP is non-global, private, loopback, link-local, CGNAT, or special."""
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
@@ -69,7 +80,8 @@ def is_forbidden_outbound_ip(ip_str: str) -> bool:
         ip = ip.ipv4_mapped
 
     if (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -80,8 +92,10 @@ def is_forbidden_outbound_ip(ip_str: str) -> bool:
 
     if isinstance(ip, ipaddress.IPv4Address) and ip in CGNAT_NET:
         return True
-    if isinstance(ip, ipaddress.IPv6Address) and ip in TAILSCALE_ULA_NET:
-        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        for net in _EXTRA_FORBIDDEN_V6:
+            if ip in net:
+                return True
 
     return False
 
@@ -92,11 +106,7 @@ def resolve_and_validate_url(
     resolve_dns: bool = True,
     resolver: Callable[..., list[Any]] | None = None,
 ) -> tuple[urllib.parse.SplitResult, list[str]]:
-    """Validate an outbound HTTPS URL against SSRF and return (parsed, validated_ips).
-
-    All resolved IP addresses are verified; if ANY resolved address falls in a
-    forbidden range, the entire request is rejected fail-closed.
-    """
+    """Validate an outbound HTTPS URL against SSRF and return (parsed, validated_ips)."""
     if not url or not isinstance(url, str):
         raise ValueError("URL must be a non-empty string")
 
@@ -131,7 +141,6 @@ def resolve_and_validate_url(
     if port < 1 or port > 65535:
         raise ValueError(f"Invalid port in outbound URL: {port}")
 
-    # Literal IP check first
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -178,18 +187,14 @@ def validate_outbound_url(
     resolve_dns: bool = True,
     resolver: Callable[..., list[Any]] | None = None,
 ) -> str:
-    """Strictly validate an outbound alert/webhook URL against SSRF.
-
-    Raises ValueError on any violation.
-    """
+    """Strictly validate an outbound alert/webhook URL against SSRF."""
     resolve_and_validate_url(url, resolve_dns=resolve_dns, resolver=resolver)
     return url.strip()
 
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection that connects strictly to a pre-validated IP address
-    while preserving TLS SNI and strict X.509 certificate hostname verification
-    for the original hostname (eliminates DNS-rebinding TOCTOU).
+    """HTTPSConnection pinned strictly to a pre-validated IP while preserving
+    TLS 1.2+ SNI and strict X.509 certificate hostname verification.
     """
 
     def __init__(
@@ -219,7 +224,7 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class CooldownTracker:
-    """In-memory (optionally file-backed) per-key alert cooldown tracker."""
+    """Thread-safe, symlink-safe per-key alert cooldown tracker."""
 
     def __init__(
         self,
@@ -228,15 +233,19 @@ class CooldownTracker:
     ) -> None:
         self.cooldown_sec = max(0.0, float(cooldown_sec))
         self.state_file = Path(state_file) if state_file else None
+        self._lock = threading.Lock()
         self._seen: dict[str, float] = {}
         if self.state_file:
             self._load()
 
     def _load(self) -> None:
-        if not self.state_file or not self.state_file.exists():
+        if not self.state_file or not self.state_file.exists() or self.state_file.is_symlink():
             return
         try:
-            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.state_file, flags)
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                data = json.loads(fh.read(2_097_152))
             if isinstance(data, dict):
                 now = time.time()
                 self._seen = {
@@ -247,36 +256,60 @@ class CooldownTracker:
         except (OSError, ValueError, TypeError):
             self._seen = {}
 
-    def _save(self) -> None:
+    def _save_locked(self) -> None:
         if not self.state_file:
             return
         try:
-            self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_file.with_suffix(".tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(self._seen, fh)
-            os.replace(tmp, self.state_file)
-        except OSError:
-            pass
+            parent = self.state_file.parent
+            if parent.is_symlink() or self.state_file.is_symlink():
+                LOG.warning("Refusing symlinked cooldown path: %s", self.state_file)
+                return
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # Refuse writing as root into a directory owned by a non-root user
+            if os.geteuid() == 0:
+                p_st = parent.stat()
+                if p_st.st_uid != 0 or (p_st.st_mode & 0o022):
+                    LOG.warning("Refusing root write into untrusted cooldown dir: %s", parent)
+                    return
+            tmp = parent / f".{self.state_file.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp, flags, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(self._seen, fh)
+                os.replace(tmp, self.state_file)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except OSError as exc:
+            LOG.warning("Failed to persist cooldown state: %s", exc)
 
     def should_send(self, key: str, now: float | None = None) -> bool:
         """Return True if key is outside cooldown and record the send timestamp."""
         ts = time.time() if now is None else now
-        last = self._seen.get(key)
-        if last is not None and (ts - last) < self.cooldown_sec:
-            return False
+        with self._lock:
+            last = self._seen.get(key)
+            if last is not None and (ts - last) < self.cooldown_sec:
+                return False
 
-        if len(self._seen) >= MAX_COOLDOWN_ENTRIES:
-            cutoff = ts - self.cooldown_sec
-            self._seen = {k: v for k, v in self._seen.items() if v > cutoff}
             if len(self._seen) >= MAX_COOLDOWN_ENTRIES:
-                oldest = sorted(self._seen.items(), key=lambda item: item[1])
-                self._seen = dict(oldest[len(oldest) // 2 :])
+                cutoff = ts - self.cooldown_sec
+                self._seen = {k: v for k, v in self._seen.items() if v > cutoff}
+                if len(self._seen) >= MAX_COOLDOWN_ENTRIES:
+                    oldest = sorted(self._seen.items(), key=lambda item: item[1])
+                    self._seen = dict(oldest[len(oldest) // 2 :])
 
-        self._seen[key] = ts
-        self._save()
-        return True
+            self._seen[key] = ts
+            self._save_locked()
+            return True
+
+
+def _format_host_header(host: str, port: int) -> str:
+    formatted = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return formatted if port == 443 else f"{formatted}:{port}"
 
 
 def _http_request(
@@ -289,7 +322,7 @@ def _http_request(
     resolver: Callable[..., list[Any]] | None = None,
     connection_factory: Callable[..., http.client.HTTPSConnection] = PinnedHTTPSConnection,
 ) -> tuple[int, bytes]:
-    """Perform a single zero-TOCTOU DNS-pinned, no-redirect HTTPS request."""
+    """Perform a single zero-TOCTOU DNS-pinned, dual-stack resilient, no-redirect HTTPS request."""
     parsed, validated_ips = resolve_and_validate_url(url, resolve_dns=True, resolver=resolver)
     if not validated_ips:
         raise ValueError("No validated IP address available for outbound request")
@@ -301,30 +334,88 @@ def _http_request(
         path = f"{path}?{parsed.query}"
 
     req_headers: dict[str, str] = {
-        "Host": host if port == 443 else f"{host}:{port}",
+        "Host": _format_host_header(host, port),
         "User-Agent": USER_AGENT,
         "Connection": "close",
     }
     for k, v in (headers or {}).items():
-        safe_k = str(k).replace("\r", "").replace("\n", "")
-        safe_v = str(v).replace("\r", "").replace("\n", "")
+        safe_k = str(k).replace("\r", "").replace("\n", "").encode("ascii", "replace").decode("ascii")
+        safe_v = str(v).replace("\r", "").replace("\n", "").encode("ascii", "replace").decode("ascii")
         req_headers[safe_k] = safe_v
 
-    conn = connection_factory(host, port, pinned_ip=validated_ips[0], timeout=timeout)
+    last_err: Exception | None = None
+    for pinned_ip in validated_ips[:4]:
+        conn = connection_factory(host, port, pinned_ip=pinned_ip, timeout=timeout)
+        try:
+            conn.request(method, path, body=data, headers=req_headers)
+            resp = conn.getresponse()
+            status = int(resp.status)
+            body = resp.read(MAX_RESPONSE_BYTES)
+            if 300 <= status < 400:
+                raise RedirectBlockedError(status, resp.getheader("Location") or "")
+            return status, body
+        except OSError as exc:
+            last_err = exc
+            continue
+        finally:
+            conn.close()
+
+    assert last_err is not None
+    raise last_err
+
+
+def _has_ambient_capabilities() -> bool:
+    """Return True if the current Linux process holds any non-zero ambient capabilities."""
     try:
-        conn.request(method, path, body=data, headers=req_headers)
-        resp = conn.getresponse()
-        status = int(resp.status)
-        body = resp.read(MAX_RESPONSE_BYTES)
-        if 300 <= status < 400:
-            raise RedirectBlockedError(status, resp.getheader("Location") or "")
-        return status, body
-    finally:
-        conn.close()
+        with open("/proc/self/status", "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("CapAmb:"):
+                    val = line.split(":", 1)[1].strip()
+                    return int(val, 16) != 0
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _validate_exec_binary(path_str: str) -> str | None:
+    """Verify AGENTWALL_NTFY_EXEC binary and all parent dirs are root-owned, non-symlink, non-writable."""
+    exe = Path(path_str)
+    if not exe.is_absolute():
+        return "error:relative_exec_path"
+    try:
+        st_l = os.lstat(exe)
+        if stat.S_ISLNK(st_l.st_mode):
+            return "error:symlink_exec_path"
+        if not stat.S_ISREG(st_l.st_mode):
+            return "error:not_regular_file"
+        if st_l.st_mode & 0o022:
+            return "error:writable_exec_path"
+        if st_l.st_uid != 0:
+            return "error:non_root_exec_owner"
+        # Verify every parent directory up to '/' is root-owned, non-symlink, and not group/world-writable
+        for parent in exe.parents:
+            st_p = os.lstat(parent)
+            if stat.S_ISLNK(st_p.st_mode):
+                return "error:symlink_exec_parent"
+            if st_p.st_uid != 0 or (st_p.st_mode & 0o022):
+                return "error:writable_exec_parent"
+    except OSError:
+        return "error:exec_not_found"
+    return None
+
+
+def _format_cloudflare_ip(ip_str: str) -> str:
+    """Cloudflare Rules Lists require /64 CIDR for IPv6 entries and bare IPs for IPv4."""
+    ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
 
 
 class AlertDispatcher:
-    """Multi-channel SSRF-safe alert dispatcher with cooldown deduplication."""
+    """Multi-channel SSRF-safe alert dispatcher with thread-safe cooldown deduplication."""
 
     def __init__(
         self,
@@ -424,6 +515,9 @@ class AlertDispatcher:
                 },
                 timeout=self.timeout_sec,
             )
+            if not (200 <= status < 300):
+                LOG.warning("ntfy delivery returned HTTP %d", status)
+                return f"error:http_{status}"
             return f"ok:{status}"
         except Exception as exc:
             LOG.warning("ntfy delivery failed: %s", exc)
@@ -435,10 +529,13 @@ class AlertDispatcher:
             argv = shlex.split(self.ntfy_exec)
             if not argv:
                 return "error:empty_command"
-            exe = Path(argv[0])
-            if not exe.is_absolute():
-                LOG.warning("Refusing relative AGENTWALL_NTFY_EXEC path: %r", argv[0])
-                return "error:relative_exec_path"
+            err = _validate_exec_binary(argv[0])
+            if err:
+                LOG.warning("Refusing AGENTWALL_NTFY_EXEC %r: %s", argv[0], err)
+                return err
+            if _has_ambient_capabilities():
+                LOG.warning("Refusing AGENTWALL_NTFY_EXEC %r while ambient capabilities are present", argv[0])
+                return "error:ambient_caps_present"
             proc = subprocess.run(
                 argv,
                 input=json.dumps(payload).encode("utf-8"),
@@ -449,6 +546,7 @@ class AlertDispatcher:
                 check=False,
             )
             if proc.returncode != 0:
+                LOG.warning("ntfy_exec exited with status %d", proc.returncode)
                 return f"error:exit_{proc.returncode}"
             return "ok"
         except Exception as exc:
@@ -470,6 +568,9 @@ class AlertDispatcher:
                 headers={"Content-Type": "application/json"},
                 timeout=self.timeout_sec,
             )
+            if not (200 <= status < 300):
+                LOG.warning("webhook delivery returned HTTP %d", status)
+                return f"error:http_{status}"
             return f"ok:{status}"
         except Exception as exc:
             LOG.warning("webhook delivery failed: %s", exc)
@@ -487,7 +588,8 @@ class AlertDispatcher:
             f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
             f"/rules/lists/{list_id}/items"
         )
-        body = [{"ip": ip, "comment": f"agentwall:{rule}"[:500]}]
+        cf_ip = _format_cloudflare_ip(ip)
+        body = [{"ip": cf_ip, "comment": f"agentwall:{rule}"[:500]}]
         try:
             status, _ = _http_request(
                 url,
@@ -499,6 +601,9 @@ class AlertDispatcher:
                 },
                 timeout=self.timeout_sec,
             )
+            if not (200 <= status < 300):
+                LOG.warning("Cloudflare IP list push returned HTTP %d", status)
+                return f"error:http_{status}"
             return f"ok:{status}"
         except Exception as exc:
             LOG.warning("Cloudflare IP list push failed: %s", exc)

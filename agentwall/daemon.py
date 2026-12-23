@@ -1,6 +1,6 @@
 """AgentWall defensive firewall, stealth self-verifying HMAC honeytoken engine,
 multi-window & distributed-subnet behavioral anti-recon detector,
-tamper-evident audit log, and self-DoS-proof passive LLM tarpit.
+tamper-evident rotating audit log, and self-DoS-proof passive LLM tarpit.
 
 Zero external dependencies (Python 3.10+ stdlib only).
 """
@@ -17,11 +17,13 @@ import ipaddress
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import signal
 import sqlite3
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -48,11 +50,13 @@ __all__ = [
     "DEFAULT_CANARY_PREFIX",
     "DEFAULT_CANARY_SECONDARY_PREFIX",
     "DEFAULT_LURE_PREFIX",
+    "HashChainedAuditLog",
     "MAX_CONNECTIONS",
     "MAX_TARPIT_SLOTS",
     "is_loopback_host",
     "is_protected_ip",
     "normalize_ip",
+    "normalize_lure_prefix",
     "subnet_key_for_ip",
     "validate_outbound_url",
 ]
@@ -61,7 +65,8 @@ LOG = logging.getLogger("agentwall.daemon")
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8899
-MAX_CONNECTIONS = 256
+MAX_CONNECTIONS = 256          # Dedicated capacity for /internal/* and /health
+MAX_TRAP_CONNECTIONS = 64      # Isolated pool so /trap/* can NEVER starve /internal/check
 MAX_TARPIT_SLOTS = 48
 DEFAULT_TARPIT_DURATION_SEC = 5.0
 DEFAULT_TARPIT_CHUNKS = 10
@@ -84,12 +89,18 @@ SUBNET_MIN_DISTINCT_IPS = 4
 
 MAX_HEADER_BYTES = 16384
 MAX_BODY_BYTES = 65536
-READ_TIMEOUT_SEC = 5.0
+HEADER_TIMEOUT_SEC = 2.0
+BODY_TIMEOUT_SEC = 2.0
 MAX_TRACKED_IPS = 20000
 MAX_TRACKED_SUBNETS = 5000
 MAX_ACTIVE_BANS = 50000
+MAX_ISSUED_CANARIES = 50000
+MAX_TOKEN_CANDIDATES = 16
+MAX_TOKEN_SCAN_BYTES = 4096
+MAX_AUDIT_LOG_BYTES = 20 * 1024 * 1024  # 20 MiB per rotated audit segment
+MAX_ALERT_QUEUE = 256
+ALERT_WORKERS = 2
 
-# Stealth defaults: realistic production key prefixes (NEVER spell out "canary"!)
 DEFAULT_CANARY_PREFIX = "ak_live_"
 DEFAULT_CANARY_SECONDARY_PREFIX = "sk_live_"
 DEFAULT_LURE_PREFIX = "/_ops/v2/"
@@ -98,7 +109,15 @@ TOKEN_TAG_HEX_LEN = 24
 TOKEN_BODY_HEX_LEN = TOKEN_SALT_HEX_LEN + TOKEN_TAG_HEX_LEN  # 32 hex chars
 
 _VALID_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{2,23}_$")
+_VALID_LURE_RE = re.compile(r"^/[A-Za-z0-9/_-]{2,64}/$")
 _VALID_METHOD_RE = re.compile(r"^[A-Z]{2,16}$")
+_VALID_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$")
+
+MAX_ERROR_PATHS_PER_IP = 128
+MAX_SUBNET_EVENTS = 512
+MAX_RECENT_CANARIES = 4096
+RECENT_CANARY_TTL_SEC = 3600.0
+WRITE_DRAIN_TIMEOUT_SEC = 2.0
 
 DEFAULT_CANARY_PATHS: frozenset[str] = frozenset(
     {
@@ -122,9 +141,8 @@ DEFAULT_CANARY_PATHS: frozenset[str] = frozenset(
     }
 )
 
-SUSPICIOUS_METHODS: frozenset[str] = frozenset(
-    {"TRACE", "PROPFIND", "CONNECT", "TRACK", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "DEBUG"}
-)
+BASE_SUSPICIOUS_METHODS: frozenset[str] = frozenset({"TRACE", "CONNECT", "TRACK", "DEBUG"})
+WEBDAV_METHODS: frozenset[str] = frozenset({"PROPFIND", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK"})
 
 EXPLOIT_PATTERNS: tuple[str, ...] = (
     "../",
@@ -147,11 +165,14 @@ ERROR_ENTROPY_STATUSES: frozenset[int] = frozenset({400, 401, 403, 404, 405})
 AUTH_BURST_STATUSES: frozenset[int] = frozenset({401, 403})
 
 PROTECTED_NETWORKS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("::/128"),
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
     CGNAT_NET,           # 100.64.0.0/10 (Tailscale & CGNAT)
     TAILSCALE_ULA_NET,   # fd7a:115c:a1e0::/48 (Tailscale IPv6)
     ipaddress.ip_network("fe80::/10"),
@@ -246,7 +267,7 @@ def parse_extra_paths(raw: str | None) -> frozenset[str]:
     for part in raw.split(","):
         p = part.strip()
         if p and p.startswith("/"):
-            out.add(p.split("?", 1)[0])
+            out.add(p.split("?", 1)[0].lower())
     return frozenset(out)
 
 
@@ -256,21 +277,27 @@ def normalize_lure_prefix(raw: str | None) -> str:
         val = "/" + val
     if not val.endswith("/"):
         val = val + "/"
-    if val == "/":
-        raise ValueError("lure_prefix must not be root '/'")
+    val = re.sub(r"/{2,}", "/", val)
+    if not _VALID_LURE_RE.match(val) or ".." in val:
+        raise ValueError(
+            f"Invalid lure_prefix {raw!r} (must match ^/[A-Za-z0-9/_-]{{2,64}}/$ and not contain '..')"
+        )
     return val
 
 
-def detect_exploit_signals(method: str, raw_target: str) -> list[str]:
+def detect_exploit_signals(
+    method: str, raw_target: str, *, allow_webdav: bool = False
+) -> list[str]:
     """Return list of exploit / suspicious method signal names triggered by a request."""
     signals: list[str] = []
     m = (method or "GET").upper()
-    if m in SUSPICIOUS_METHODS:
+    suspicious = BASE_SUSPICIOUS_METHODS if allow_webdav else (BASE_SUSPICIOUS_METHODS | WEBDAV_METHODS)
+    if m in suspicious:
         signals.append(f"method:{m}")
 
-    raw_lower = (raw_target or "").lower()
-    decoded_lower = urllib.parse.unquote(raw_lower)
-    double_decoded = urllib.parse.unquote(decoded_lower)
+    raw_lower = (raw_target or "")[:1024].lower()
+    decoded_lower = urllib.parse.unquote_plus(raw_lower)
+    double_decoded = urllib.parse.unquote_plus(decoded_lower)
     candidates = (raw_lower, decoded_lower, double_decoded)
 
     for pattern in EXPLOIT_PATTERNS:
@@ -287,6 +314,17 @@ def normalize_error_path(raw_target: str) -> str:
     return path[:256]
 
 
+def _is_cross_site_get_or_head(method: str, headers: dict[str, str] | None) -> bool:
+    """Detect browser-triggered cross-site GET/HEAD requests (<img>, <iframe>, fetch(no-cors),
+    sendBeacon, cross-site links) that must never weaponize IP bans against innocent visitors."""
+    if method.upper() not in {"GET", "HEAD"}:
+        return False
+    if not headers:
+        return False
+    site = (headers.get("sec-fetch-site") or "").strip().lower()
+    return site == "cross-site"
+
+
 @dataclasses.dataclass
 class AgentWallConfig:
     host: str = DEFAULT_HOST
@@ -297,17 +335,22 @@ class AgentWallConfig:
     internal_token: str = ""
     internal_token_previous: str = ""
     max_connections: int = MAX_CONNECTIONS
+    max_trap_connections: int = MAX_TRAP_CONNECTIONS
     max_tarpit_slots: int = MAX_TARPIT_SLOTS
     tarpit_duration_sec: float = DEFAULT_TARPIT_DURATION_SEC
     tarpit_chunks: int = DEFAULT_TARPIT_CHUNKS
     allowlist_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
     trusted_proxy_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
+    # Strictly honor ONLY this header by default (prevents fallback spoofing); set "auto" for legacy chain
+    client_ip_header: str = "x-agentwall-client-ip"
     allow_unauthenticated_check: bool = False
     require_trap_token: bool = False
-    # Configurable stealth deception parameters (Kerckhoffs's Principle)
+    allow_webdav_methods: bool = False
+    # Configurable stealth deception parameters
     canary_prefix: str = DEFAULT_CANARY_PREFIX
     canary_secondary_prefix: str = DEFAULT_CANARY_SECONDARY_PREFIX
     lure_prefix: str = DEFAULT_LURE_PREFIX
+    lure_prefix_previous: str = ""
     extra_canary_paths: frozenset[str] = frozenset()
     # Configurable multi-window & distributed behavioral thresholds
     window_sec: float = WINDOW_SEC
@@ -320,6 +363,7 @@ class AgentWallConfig:
     subnet_min_distinct_ips: int = SUBNET_MIN_DISTINCT_IPS
     threshold_jitter: int = 0
     audit_log_path: str | None = None
+    audit_max_bytes: int = MAX_AUDIT_LOG_BYTES
 
     def validate(self) -> None:
         if not self.allow_non_loopback and not is_loopback_host(self.host):
@@ -330,8 +374,8 @@ class AgentWallConfig:
             raise ValueError(f"Invalid port: {self.port}")
         if self.max_tarpit_slots < 1:
             raise ValueError("max_tarpit_slots must be >= 1")
-        if self.max_connections < 1:
-            raise ValueError("max_connections must be >= 1")
+        if self.max_connections < 1 or self.max_trap_connections < 1:
+            raise ValueError("max_connections and max_trap_connections must be >= 1")
         if not _VALID_PREFIX_RE.match(self.canary_prefix):
             raise ValueError(
                 f"Invalid canary_prefix {self.canary_prefix!r} (expected e.g. 'ak_live_')"
@@ -341,8 +385,14 @@ class AgentWallConfig:
                 f"Invalid canary_secondary_prefix {self.canary_secondary_prefix!r} (expected e.g. 'sk_live_')"
             )
         self.lure_prefix = normalize_lure_prefix(self.lure_prefix)
+        if self.lure_prefix_previous:
+            self.lure_prefix_previous = normalize_lure_prefix(self.lure_prefix_previous)
         if self.threshold_jitter < 0:
             raise ValueError("threshold_jitter must be >= 0")
+        hdr = (self.client_ip_header or "x-agentwall-client-ip").strip().lower()
+        if hdr != "auto" and not _VALID_HEADER_NAME_RE.match(hdr):
+            raise ValueError(f"Invalid client_ip_header: {self.client_ip_header!r}")
+        self.client_ip_header = hdr
 
 
 def _load_or_create_hmac_secret(db_path: str, env_secret: str | None) -> bytes:
@@ -351,40 +401,50 @@ def _load_or_create_hmac_secret(db_path: str, env_secret: str | None) -> bytes:
     if db_path == ":memory:":
         return secrets.token_bytes(32)
     key_path = Path(db_path).parent / "hmac.key"
-    if key_path.exists():
+    if key_path.exists() and not key_path.is_symlink():
         data = key_path.read_bytes().strip()
         if len(data) >= 16:
             return data
-    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     secret = secrets.token_hex(32).encode("ascii")
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(key_path, flags, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(secret)
     return secret
 
 
 class HashChainedAuditLog:
-    """Append-only SHA-256 hash-chained JSONL security audit log."""
+    """Append-only, size-bounded rotating SHA-256 hash-chained JSONL audit log."""
 
     GENESIS_HASH = "0" * 64
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, max_bytes: int = MAX_AUDIT_LOG_BYTES) -> None:
         self.path = Path(path)
+        self.max_bytes = max(4096, int(max_bytes))
+        self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._last_hash = self._recover_last_hash()
 
     def _recover_last_hash(self) -> str:
-        if not self.path.exists():
+        """O(1) tail seek from EOF to recover the last hash without reading the full file."""
+        if not self.path.exists() or self.path.is_symlink():
             return self.GENESIS_HASH
         try:
-            last_line = ""
-            with self.path.open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.strip():
-                        last_line = line
-            if not last_line:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.path, flags)
+            with os.fdopen(fd, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size == 0:
+                    return self.GENESIS_HASH
+                read_len = min(size, 16384)
+                fh.seek(size - read_len, os.SEEK_SET)
+                chunk = fh.read(read_len).decode("utf-8", errors="replace")
+            lines = [ln for ln in chunk.splitlines() if ln.strip()]
+            if not lines:
                 return self.GENESIS_HASH
-            rec = json.loads(last_line)
+            rec = json.loads(lines[-1])
             h = rec.get("sha256")
             if isinstance(h, str) and len(h) == 64:
                 return h
@@ -392,7 +452,21 @@ class HashChainedAuditLog:
             pass
         return self.GENESIS_HASH
 
-    def append(self, event: dict[str, Any]) -> str:
+    def _rotate_if_needed_locked(self) -> None:
+        if not self.path.exists() or self.path.is_symlink():
+            return
+        try:
+            if self.path.stat().st_size >= self.max_bytes:
+                rotated = self.path.with_name(f"{self.path.name}.1")
+                os.replace(self.path, rotated)
+                # Keep chain continuity into new segment via GENESIS_HASH + prev_segment_sha256
+                prev_seg_hash = self._last_hash
+                self._last_hash = self.GENESIS_HASH
+                self._append_locked({"event": "log_rotated", "prev_segment_sha256": prev_seg_hash})
+        except OSError as exc:
+            LOG.warning("Audit log rotation failed: %s", exc)
+
+    def _append_locked(self, event: dict[str, Any]) -> str:
         payload = {
             "ts": int(time.time()),
             "prev_sha256": self._last_hash,
@@ -403,7 +477,11 @@ class HashChainedAuditLog:
         payload["sha256"] = digest
         line = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            if self.path.is_symlink():
+                LOG.warning("Refusing symlinked audit log: %s", self.path)
+                return digest
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.path, flags, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(line)
             self._last_hash = digest
@@ -411,15 +489,30 @@ class HashChainedAuditLog:
             LOG.warning("Failed to append audit log: %s", exc)
         return digest
 
+    def append(self, event: dict[str, Any]) -> str:
+        with self._lock:
+            self._rotate_if_needed_locked()
+            return self._append_locked(event)
+
     @classmethod
-    def verify_file(cls, path: str | Path) -> tuple[bool, int]:
-        """Verify entire hash chain of an audit log file. Returns (valid, record_count)."""
+    def verify_file(cls, path: str | Path, max_bytes: int = 50 * 1024 * 1024) -> tuple[bool, int]:
+        """Verify entire hash chain of an audit log file safely (refuses symlinks & huge files)."""
         p = Path(path)
+        if p.is_symlink():
+            return False, 0
         if not p.exists():
             return True, 0
+        try:
+            if p.stat().st_size > max_bytes:
+                return False, 0
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(p, flags)
+        except OSError:
+            return False, 0
+
         expected_prev = cls.GENESIS_HASH
         count = 0
-        with p.open("r", encoding="utf-8") as fh:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
             for raw in fh:
                 line = raw.strip()
                 if not line:
@@ -444,8 +537,8 @@ class _IPWindowState:
     __slots__ = ("error_paths", "slow_error_paths", "auth_hits", "exploit_hits", "last_seen")
 
     def __init__(self) -> None:
-        self.error_paths: collections.deque[tuple[float, str]] = collections.deque()
-        self.slow_error_paths: collections.deque[tuple[float, str]] = collections.deque()
+        self.error_paths: dict[str, float] = {}
+        self.slow_error_paths: dict[str, float] = {}
         self.auth_hits: collections.deque[float] = collections.deque()
         self.exploit_hits: collections.deque[tuple[float, int]] = collections.deque()
         self.last_seen: float = 0.0
@@ -453,33 +546,49 @@ class _IPWindowState:
     def prune(self, now: float, window_sec: float, slow_window_sec: float) -> None:
         cutoff = now - window_sec
         slow_cutoff = now - slow_window_sec
-        while self.error_paths and self.error_paths[0][0] < cutoff:
-            self.error_paths.popleft()
-        while self.slow_error_paths and self.slow_error_paths[0][0] < slow_cutoff:
-            self.slow_error_paths.popleft()
+        if self.error_paths:
+            self.error_paths = {p: t for p, t in self.error_paths.items() if t >= cutoff}
+        if self.slow_error_paths:
+            self.slow_error_paths = {p: t for p, t in self.slow_error_paths.items() if t >= slow_cutoff}
         while self.auth_hits and self.auth_hits[0] < cutoff:
             self.auth_hits.popleft()
         while self.exploit_hits and self.exploit_hits[0][0] < cutoff:
             self.exploit_hits.popleft()
+
+    def record_error_path(self, norm_path: str, now: float, max_entries: int = MAX_ERROR_PATHS_PER_IP) -> None:
+        self.error_paths[norm_path] = now
+        if len(self.error_paths) > max_entries:
+            oldest = min(self.error_paths, key=self.error_paths.__getitem__)
+            self.error_paths.pop(oldest, None)
+        self.slow_error_paths[norm_path] = now
+        if len(self.slow_error_paths) > max_entries:
+            oldest_s = min(self.slow_error_paths, key=self.slow_error_paths.__getitem__)
+            self.slow_error_paths.pop(oldest_s, None)
 
 
 class _SubnetWindowState:
     __slots__ = ("events", "last_seen")
 
     def __init__(self) -> None:
-        # deque of (ts, ip, normalized_path)
-        self.events: collections.deque[tuple[float, str, str]] = collections.deque()
+        self.events: dict[tuple[str, str], float] = {}
         self.last_seen: float = 0.0
 
     def prune(self, now: float, window_sec: float) -> None:
         cutoff = now - window_sec
-        while self.events and self.events[0][0] < cutoff:
-            self.events.popleft()
+        if self.events:
+            self.events = {k: t for k, t in self.events.items() if t >= cutoff}
+
+    def record(self, ip: str, norm_path: str, now: float, max_entries: int = MAX_SUBNET_EVENTS) -> None:
+        self.events[(ip, norm_path)] = now
+        if len(self.events) > max_entries:
+            oldest = min(self.events, key=self.events.__getitem__)
+            self.events.pop(oldest, None)
 
 
 class AgentWallEngine:
-    """Core state engine: O(1) RAM ban cache + SQLite durability, self-verifying
-    stealth HMAC honeytokens, multi-window & distributed-subnet behavioral rules.
+    """Core state engine: O(1) RAM ban cache + bounded SQLite durability,
+    self-verifying stealth HMAC honeytokens, bounded alert worker pool,
+    and multi-window & distributed-subnet behavioral rules.
     """
 
     def __init__(
@@ -493,12 +602,18 @@ class AgentWallEngine:
             config.db_path, os.environ.get("AGENTWALL_HMAC_SECRET")
         )
         self.alerts = alerts or AlertDispatcher()
-        self.audit_log = HashChainedAuditLog(config.audit_log_path) if config.audit_log_path else None
+        self.audit_log = (
+            HashChainedAuditLog(config.audit_log_path, max_bytes=config.audit_max_bytes)
+            if config.audit_log_path
+            else None
+        )
 
         self.canary_prefixes: tuple[str, ...] = tuple(
             dict.fromkeys((config.canary_prefix, config.canary_secondary_prefix))
         )
-        escaped_prefixes = "|".join(re.escape(p) for p in self.canary_prefixes)
+        # Sort longest-first so regex matches longest overlapping prefix first
+        sorted_prefixes = sorted(self.canary_prefixes, key=len, reverse=True)
+        escaped_prefixes = "|".join(re.escape(p) for p in sorted_prefixes)
         self._token_candidate_re = re.compile(
             rf"(?<![A-Za-z0-9_])(?:{escaped_prefixes})[0-9a-f]{{{TOKEN_BODY_HEX_LEN}}}(?![0-9a-fA-F])"
         )
@@ -506,16 +621,48 @@ class AgentWallEngine:
             p.lower() for p in (DEFAULT_CANARY_PATHS | config.extra_canary_paths)
         )
         self.lure_prefix: str = config.lure_prefix
-        self.lure_prefix_lower: str = config.lure_prefix.lower()
-        self.lure_base: str = config.lure_prefix.rstrip("/")
-        self.lure_base_lower: str = self.lure_base.lower()
+        self.lure_prefixes_lower: tuple[str, ...] = tuple(
+            p.lower() for p in (config.lure_prefix, config.lure_prefix_previous) if p
+        )
+        self.lure_bases_lower: tuple[str, ...] = tuple(p.rstrip("/") for p in self.lure_prefixes_lower)
 
         self._windows: collections.OrderedDict[str, _IPWindowState] = collections.OrderedDict()
         self._subnets: collections.OrderedDict[str, _SubnetWindowState] = collections.OrderedDict()
-        # O(1) hot ban cache: ip -> ban_record dict
         self._active_bans: dict[str, dict[str, Any]] = {}
+        self._recent_canaries: collections.OrderedDict[str, float] = collections.OrderedDict()
+        self._issuance_write_count = 0
         self._db = self._init_db(config.db_path)
         self._reload_active_bans()
+
+        # Bounded alert dispatch queue + worker threads (prevents thread exhaustion under ban storms)
+        self._alert_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=MAX_ALERT_QUEUE)
+        self._alert_workers: list[threading.Thread] = []
+        self._closed = False
+
+    def _ensure_alert_workers(self) -> None:
+        if self._alert_workers or self._closed:
+            return
+        for idx in range(ALERT_WORKERS):
+            t = threading.Thread(
+                target=self._alert_worker_loop,
+                name=f"agentwall-alert-{idx}",
+                daemon=True,
+            )
+            t.start()
+            self._alert_workers.append(t)
+
+    def _alert_worker_loop(self) -> None:
+        while True:
+            item = self._alert_queue.get()
+            if item is None:
+                self._alert_queue.task_done()
+                return
+            try:
+                self.alerts.dispatch(**item)
+            except Exception as exc:
+                LOG.warning("Alert worker error: %s", exc)
+            finally:
+                self._alert_queue.task_done()
 
     def _init_db(self, db_path: str) -> sqlite3.Connection:
         if db_path != ":memory:":
@@ -555,8 +702,8 @@ class AgentWallEngine:
             self._db.execute("DELETE FROM bans WHERE expires_at <= ?", (ts,))
         rows = self._db.execute(
             "SELECT ip, rule, reason, created_at, expires_at, hits, meta_json "
-            "FROM bans WHERE expires_at > ?",
-            (ts,),
+            "FROM bans WHERE expires_at > ? ORDER BY expires_at DESC LIMIT ?",
+            (ts, MAX_ACTIVE_BANS),
         ).fetchall()
         self._active_bans = {
             r["ip"]: {
@@ -572,6 +719,15 @@ class AgentWallEngine:
         }
 
     def close(self) -> None:
+        self._closed = True
+        for _ in self._alert_workers:
+            try:
+                self._alert_queue.put_nowait(None)
+            except queue.Full:
+                pass
+        for t in self._alert_workers:
+            t.join(timeout=1.0)
+        self._alert_workers.clear()
         self._db.close()
 
     # -- Path classification (normalized against //, %2e, case bypasses) ----
@@ -586,18 +742,18 @@ class AgentWallEngine:
 
     def is_lure_path(self, path: str) -> bool:
         clean = self._normalize_match_path(path)
-        return clean == self.lure_base_lower or clean.startswith(self.lure_prefix_lower)
+        for base, pref in zip(self.lure_bases_lower, self.lure_prefixes_lower):
+            if clean == base or clean.startswith(pref):
+                return True
+        return False
 
     def is_canary_path(self, path: str) -> bool:
         clean = self._normalize_match_path(path)
         return clean in self.canary_paths or self.is_lure_path(clean)
 
-    # -- Auth helper (supports zero-downtime dual-token rotation) -----------
+    # -- Auth helper (zero-downtime dual-token rotation) --------------------
 
     def verify_internal_token(self, presented: str | None) -> bool:
-        """Constant-time token verification with optional zero-downtime grace token.
-        Fail-closed when primary token is unset.
-        """
         expected = self.config.internal_token
         if not expected or not presented:
             return False
@@ -617,11 +773,6 @@ class AgentWallEngine:
         ).hexdigest()[:TOKEN_TAG_HEX_LEN]
 
     def mint_canary_token(self, ip: str, prefix: str | None = None) -> str:
-        """Derive a stealth per-IP self-verifying HMAC-SHA256 honeytoken.
-
-        Format: `<prefix><8-hex-salt><24-hex-hmac>` (looks identical to a real
-        production API key; contains zero 'canary' giveaway strings).
-        """
         chosen = prefix or self.config.canary_prefix
         if chosen not in self.canary_prefixes:
             raise ValueError(f"Unsupported canary prefix: {chosen!r}")
@@ -635,40 +786,42 @@ class AgentWallEngine:
         return f"{chosen}{salt}{tag}"
 
     def verify_canary_token(self, candidate: str) -> bool:
-        """Return True iff candidate is a genuine HMAC-signed honeytoken minted by this engine.
-
-        Real production keys sharing the exact same prefix fail this constant-time
-        check -> 0.000% false positives.
-        """
         if not candidate:
             return False
         for prefix in self.canary_prefixes:
-            if candidate.startswith(prefix):
-                body = candidate[len(prefix) :]
-                if len(body) != TOKEN_BODY_HEX_LEN:
-                    return False
-                try:
-                    int(body, 16)
-                except ValueError:
-                    return False
-                salt = body[:TOKEN_SALT_HEX_LEN]
-                tag = body[TOKEN_SALT_HEX_LEN:]
-                expected = self._compute_token_tag(prefix, salt)
-                return hmac.compare_digest(tag, expected)
+            if not candidate.startswith(prefix):
+                continue
+            body = candidate[len(prefix) :]
+            if len(body) != TOKEN_BODY_HEX_LEN:
+                continue
+            try:
+                int(body, 16)
+            except ValueError:
+                continue
+            salt = body[:TOKEN_SALT_HEX_LEN]
+            tag = body[TOKEN_SALT_HEX_LEN:]
+            expected = self._compute_token_tag(prefix, salt)
+            if hmac.compare_digest(tag, expected):
+                return True
         return False
 
     def find_verified_canary_tokens(self, *values: str | None) -> list[str]:
-        """Scan untrusted strings and return ONLY cryptographically verified honeytokens."""
+        """Scan bounded untrusted strings (capped at MAX_TOKEN_CANDIDATES distinct checks)."""
         found: list[str] = []
         seen: set[str] = set()
+        checked = 0
         for val in values:
             if not val:
                 continue
-            for cand in self._token_candidate_re.findall(val):
+            bounded = val[:MAX_TOKEN_SCAN_BYTES]
+            for cand in self._token_candidate_re.findall(bounded):
                 if cand in seen:
                     continue
+                seen.add(cand)
+                if checked >= MAX_TOKEN_CANDIDATES:
+                    return found
+                checked += 1
                 if self.verify_canary_token(cand):
-                    seen.add(cand)
                     found.append(cand)
         return found
 
@@ -680,7 +833,21 @@ class AgentWallEngine:
     ) -> None:
         ts = time.time() if now is None else now
         canon = normalize_ip(ip) or "unknown"
-        rows = [(self._token_hash(tok), canon, path[:256], ts) for tok in tokens]
+        rows: list[tuple[str, str, str, float]] = []
+        for tok in tokens:
+            th = self._token_hash(tok)
+            prev_ts = self._recent_canaries.get(th)
+            if prev_ts is not None and (ts - prev_ts) < RECENT_CANARY_TTL_SEC:
+                self._recent_canaries.move_to_end(th)
+                continue
+            self._recent_canaries[th] = ts
+            self._recent_canaries.move_to_end(th)
+            if len(self._recent_canaries) > MAX_RECENT_CANARIES:
+                self._recent_canaries.popitem(last=False)
+            rows.append((th, canon, path[:256], ts))
+        if not rows:
+            return
+        self._issuance_write_count += 1
         with self._db:
             self._db.executemany(
                 """
@@ -690,7 +857,19 @@ class AgentWallEngine:
                 """,
                 rows,
             )
-            self._db.execute("DELETE FROM issued_canaries WHERE issued_at < ?", (ts - 30 * 86400,))
+            if self._issuance_write_count % 250 == 0:
+                self._db.execute("DELETE FROM issued_canaries WHERE issued_at < ?", (ts - 30 * 86400,))
+                self._db.execute(
+                    """
+                    DELETE FROM issued_canaries
+                    WHERE token_hmac IN (
+                        SELECT token_hmac FROM issued_canaries
+                        ORDER BY issued_at DESC
+                        LIMIT -1 OFFSET ?
+                    )
+                    """,
+                    (MAX_ISSUED_CANARIES,),
+                )
 
     def lookup_canary_issuer(self, token: str) -> dict[str, Any] | None:
         row = self._db.execute(
@@ -833,10 +1012,13 @@ class AgentWallEngine:
 
         return 404, "text/plain; charset=utf-8", "Not Found\n"
 
-    # -- O(1) RAM Hot Ban Store + SQLite Durability -------------------------
+    # -- O(1) RAM Hot Ban Store + Bounded SQLite Durability -----------------
+
+    @property
+    def active_ban_count(self) -> int:
+        return len(self._active_bans)
 
     def is_banned(self, ip: str, now: float | None = None) -> dict[str, Any] | None:
-        """O(1) in-RAM ban check (zero SQLite I/O on hot path)."""
         canon = normalize_ip(ip)
         if not canon:
             return None
@@ -863,6 +1045,33 @@ class AgentWallEngine:
             reverse=True,
         )
 
+    def list_active_bans_compact(self, now: float | None = None) -> list[list[Any]]:
+        ts = time.time() if now is None else now
+        out: list[list[Any]] = []
+        expired: list[str] = []
+        for ip, rec in self._active_bans.items():
+            if rec["expires_at"] <= ts:
+                expired.append(ip)
+            else:
+                out.append([ip, int(rec["expires_at"])])
+        for ip in expired:
+            self._active_bans.pop(ip, None)
+        return out
+
+    def _evict_lowest_priority_ban(self) -> str | None:
+        """Evict the lowest-priority earliest-expiring ban (never evicting honeytoken bans ahead of behavioral)."""
+        if not self._active_bans:
+            return None
+        victim_ip = min(
+            self._active_bans,
+            key=lambda k: (
+                1 if self._active_bans[k]["rule"] in {"honeytoken_reuse", "honeytoken_origin"} else 0,
+                self._active_bans[k]["expires_at"],
+            ),
+        )
+        self._active_bans.pop(victim_ip, None)
+        return victim_ip
+
     def ban_ip(
         self,
         *,
@@ -875,7 +1084,6 @@ class AgentWallEngine:
         now: float | None = None,
         dispatch_alert: bool = True,
     ) -> dict[str, Any]:
-        """Ban an IP unless protected. Updates RAM cache + SQLite + audit log + alerts."""
         canon = normalize_ip(ip)
         if not canon or is_protected_ip(canon, self.config.allowlist_cidrs):
             return {
@@ -899,6 +1107,14 @@ class AgentWallEngine:
             hits = int(existing.get("hits", 1)) + 1
             created_at = float(existing.get("created_at", ts))
 
+        evicted_ip: str | None = None
+        if canon not in self._active_bans and len(self._active_bans) >= MAX_ACTIVE_BANS:
+            expired_ips = [k for k, v in self._active_bans.items() if v["expires_at"] <= ts]
+            for k in expired_ips:
+                self._active_bans.pop(k, None)
+            if len(self._active_bans) >= MAX_ACTIVE_BANS:
+                evicted_ip = self._evict_lowest_priority_ban()
+
         rec = {
             "ip": canon,
             "rule": rule,
@@ -908,13 +1124,11 @@ class AgentWallEngine:
             "hits": hits,
             "meta": meta_payload,
         }
-        if canon not in self._active_bans and len(self._active_bans) >= MAX_ACTIVE_BANS:
-            # Evict earliest-expiring entry so botnet floods cannot OOM memory-capped daemons
-            oldest_ip = min(self._active_bans, key=lambda k: self._active_bans[k]["expires_at"])
-            self._active_bans.pop(oldest_ip, None)
         self._active_bans[canon] = rec
 
         with self._db:
+            if evicted_ip:
+                self._db.execute("DELETE FROM bans WHERE ip = ?", (evicted_ip,))
             self._db.execute(
                 """
                 INSERT INTO bans(ip, rule, reason, created_at, expires_at, hits, meta_json)
@@ -974,32 +1188,26 @@ class AgentWallEngine:
         details: dict[str, Any],
         push_cloudflare: bool,
     ) -> None:
+        item = {
+            "rule": rule,
+            "ip": ip,
+            "severity": severity,
+            "title": title,
+            "message": message,
+            "details": details,
+            "push_cloudflare": push_cloudflare,
+        }
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
-            self.alerts.dispatch(
-                rule=rule,
-                ip=ip,
-                severity=severity,
-                title=title,
-                message=message,
-                details=details,
-                push_cloudflare=push_cloudflare,
-            )
+            self.alerts.dispatch(**item)
             return
 
-        loop.run_in_executor(
-            None,
-            lambda: self.alerts.dispatch(
-                rule=rule,
-                ip=ip,
-                severity=severity,
-                title=title,
-                message=message,
-                details=details,
-                push_cloudflare=push_cloudflare,
-            ),
-        )
+        self._ensure_alert_workers()
+        try:
+            self._alert_queue.put_nowait(item)
+        except queue.Full:
+            LOG.warning("Alert queue saturated (%d); dropping alert for %s/%s", MAX_ALERT_QUEUE, rule, ip)
 
     # -- Behavioral, Slow-and-Low, Distributed Subnet & Honeytoken Rules ----
 
@@ -1051,7 +1259,9 @@ class AgentWallEngine:
         path: str = "/",
         status: int | None = None,
         headers: dict[str, str] | None = None,
+        headers_multi: dict[str, list[str]] | None = None,
         canary_token_hint: str | None = None,
+        canary_token_via_header: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Evaluate an inbound request or telemetry event against all defense layers."""
@@ -1071,21 +1281,43 @@ class AgentWallEngine:
             }
 
         hdrs = {k.lower(): str(v) for k, v in (headers or {}).items()}
-        tokens = self.find_verified_canary_tokens(
-            path,
-            canary_token_hint,
-            hdrs.get("authorization"),
-            hdrs.get("proxy-authorization"),
-            hdrs.get("x-api-key"),
-            hdrs.get("x-auth-token"),
-            hdrs.get("cookie"),
-            hdrs.get("referer"),
-            hdrs.get("x-forwarded-uri"),
-            hdrs.get("x-original-uri"),
-        )
+        cross_site_get_head = _is_cross_site_get_or_head(method, hdrs)
 
-        # 1. Zero-FP Cryptographically Verified Stealth Honeytoken Reuse -> Instant 7d ban + URGENT
+        def _hdr_values(name: str) -> list[str]:
+            if headers_multi and name in headers_multi:
+                return headers_multi[name]
+            v = hdrs.get(name)
+            return [v] if v else []
+
+        # Separate cross-origin-unforgeable auth headers from URL/Referer/Cookie
+        # (browsers cannot send Authorization/X-API-Key on cross-site GET/HEAD without CORS preflight)
+        auth_header_vals: list[str] = []
+        for hname in ("authorization", "proxy-authorization", "x-api-key", "x-auth-token"):
+            auth_header_vals.extend(_hdr_values(hname))
+        url_vals: list[str] = [path]
+        if canary_token_hint:
+            if canary_token_via_header:
+                auth_header_vals.append(canary_token_hint)
+            else:
+                url_vals.append(canary_token_hint)
+        for hname in ("cookie", "referer", "x-forwarded-uri", "x-original-uri"):
+            url_vals.extend(_hdr_values(hname))
+
+        header_tokens = self.find_verified_canary_tokens(*auth_header_vals)
+        url_tokens = [] if header_tokens else self.find_verified_canary_tokens(*url_vals)
+        tokens = header_tokens or url_tokens
+
+        # 1. Zero-FP Cryptographically Verified Stealth Honeytoken Reuse
         if tokens:
+            # Guard against cross-site <img>/<iframe>/fetch(no-cors)/Referer ban weaponization
+            if cross_site_get_head and not header_tokens:
+                return {
+                    "banned": False,
+                    "blocked_only": True,
+                    "protected": False,
+                    "rule": "cross_site_trap_guard",
+                    "expires_at": None,
+                }
             token = tokens[0]
             issuer = self.lookup_canary_issuer(token)
             meta: dict[str, Any] = {
@@ -1105,7 +1337,6 @@ class AgentWallEngine:
                 meta=meta,
                 now=ts,
             )
-            # Proxy-rotation attribution: also ban original harvesting IP
             if issuer and issuer["source_ip"] != canon:
                 self.ban_ip(
                     ip=issuer["source_ip"],
@@ -1118,8 +1349,16 @@ class AgentWallEngine:
                 )
             return res
 
-        # 2. Zero-FP Synthetic Lure URL Follow -> Instant 7d ban + URGENT
+        # 2. Zero-FP Synthetic Lure URL Follow
         if self.is_lure_path(path):
+            if cross_site_get_head:
+                return {
+                    "banned": False,
+                    "blocked_only": True,
+                    "protected": False,
+                    "rule": "cross_site_trap_guard",
+                    "expires_at": None,
+                }
             return self.ban_ip(
                 ip=canon,
                 rule="canary_lure_followed",
@@ -1130,15 +1369,24 @@ class AgentWallEngine:
                 now=ts,
             )
 
-        # Protected IPs are never scored/banned
         if is_protected_ip(canon, self.config.allowlist_cidrs):
             return {"banned": False, "protected": True, "rule": None, "expires_at": None}
 
         state = self._get_window(canon, ts)
 
-        # 3. Exploit Payload & Suspicious Method Scoring (2 hits = 10 pts -> 24h)
-        signals = detect_exploit_signals(method, path)
+        # 3. Exploit Payload & Suspicious Method Scoring (unconditional; cross-site GET/HEAD blocks 403 without banning)
+        signals = detect_exploit_signals(
+            method, path, allow_webdav=self.config.allow_webdav_methods
+        )
         if signals:
+            if cross_site_get_head:
+                return {
+                    "banned": False,
+                    "blocked_only": True,
+                    "protected": False,
+                    "rule": "cross_site_exploit_guard",
+                    "expires_at": None,
+                }
             state.exploit_hits.append((ts, EXPLOIT_HIT_POINTS))
             total_pts = sum(pts for _, pts in state.exploit_hits)
             if total_pts >= self.config.exploit_ban_points:
@@ -1152,7 +1400,7 @@ class AgentWallEngine:
                     now=ts,
                 )
 
-        # 4. Auth Bruteforce Burst (>= 25 401/403 in 60s -> 6h)
+        # 4. Auth Bruteforce Burst
         if status in AUTH_BURST_STATUSES:
             state.auth_hits.append(ts)
             auth_limit = self._effective_threshold(
@@ -1172,46 +1420,49 @@ class AgentWallEngine:
         # 5. Fast (60s) + Slow-and-Low (600s) Distinct Error Path Entropy + Distributed /24 Subnet Recon
         if status in ERROR_ENTROPY_STATUSES:
             norm_path = normalize_error_path(path)
-            state.error_paths.append((ts, norm_path))
-            state.slow_error_paths.append((ts, norm_path))
+            max_cap = max(
+                self.config.entropy_threshold * 2,
+                self.config.slow_entropy_threshold * 2,
+                MAX_ERROR_PATHS_PER_IP,
+            )
+            state.record_error_path(norm_path, ts, max_entries=max_cap)
 
-            distinct_fast = {p for _, p in state.error_paths}
+            fast_count = len(state.error_paths)
             fast_limit = self._effective_threshold(
                 canon, "entropy", self.config.entropy_threshold, ts
             )
-            if len(distinct_fast) >= fast_limit:
+            if fast_count >= fast_limit:
                 return self.ban_ip(
                     ip=canon,
                     rule="behavioral_error_entropy",
-                    reason=f"{len(distinct_fast)} distinct error paths in {int(self.config.window_sec)}s",
+                    reason=f"{fast_count} distinct error paths in {int(self.config.window_sec)}s",
                     duration_sec=BAN_DURATION_ENTROPY_SEC,
                     severity="HIGH",
-                    meta={"distinct_error_paths_fast": len(distinct_fast)},
+                    meta={"distinct_error_paths_fast": fast_count},
                     now=ts,
                 )
 
-            distinct_slow = {p for _, p in state.slow_error_paths}
+            slow_count = len(state.slow_error_paths)
             slow_limit = self._effective_threshold(
                 canon, "slow_entropy", self.config.slow_entropy_threshold, ts
             )
-            if len(distinct_slow) >= slow_limit:
+            if slow_count >= slow_limit:
                 return self.ban_ip(
                     ip=canon,
                     rule="behavioral_slow_recon",
-                    reason=f"{len(distinct_slow)} distinct error paths in {int(self.config.slow_window_sec)}s (slow-and-low recon)",
+                    reason=f"{slow_count} distinct error paths in {int(self.config.slow_window_sec)}s (slow-and-low recon)",
                     duration_sec=BAN_DURATION_ENTROPY_SEC,
                     severity="HIGH",
-                    meta={"distinct_error_paths_slow": len(distinct_slow)},
+                    meta={"distinct_error_paths_slow": slow_count},
                     now=ts,
                 )
 
-            # Distributed /24 (IPv4) or /48 (IPv6) proxy-pool recon detection
             subnet = subnet_key_for_ip(canon)
             if subnet:
                 sub_state = self._get_subnet_window(subnet, ts)
-                sub_state.events.append((ts, canon, norm_path))
-                sub_ips = {e_ip for _, e_ip, _ in sub_state.events}
-                sub_paths = {e_path for _, _, e_path in sub_state.events}
+                sub_state.record(canon, norm_path, ts)
+                sub_ips = {e_ip for e_ip, _ in sub_state.events}
+                sub_paths = {e_path for _, e_path in sub_state.events}
                 if (
                     len(sub_ips) >= self.config.subnet_min_distinct_ips
                     and len(sub_paths) >= self.config.subnet_recon_threshold
@@ -1232,7 +1483,6 @@ class AgentWallEngine:
                         },
                         now=ts,
                     )
-                    # Also ban sibling IPs participating in the same distributed scan
                     for peer_ip in sub_ips:
                         if peer_ip != canon:
                             self.ban_ip(
@@ -1251,14 +1501,19 @@ class AgentWallEngine:
 
 
 class AgentWallServer:
-    """Hardened asyncio HTTP/1.1 loopback server with anti-smuggling parser,
-    connection concurrency cap, stealth responses, and bounded passive tarpit.
+    """Hardened asyncio HTTP/1.1 loopback server with isolated /internal vs /trap
+    connection pools, anti-smuggling parser, stealth responses, and 3 unsolvable
+    passive LLM tarpit puzzle modes.
     """
 
     def __init__(self, engine: AgentWallEngine) -> None:
         self.engine = engine
         self.config = engine.config
-        self._conn_sem = asyncio.Semaphore(self.config.max_connections)
+        self._accept_sem = asyncio.Semaphore(
+            self.config.max_connections + self.config.max_trap_connections + 64
+        )
+        self._internal_sem = asyncio.Semaphore(self.config.max_connections)
+        self._trap_sem = asyncio.Semaphore(self.config.max_trap_connections)
         self._tarpit_sem = asyncio.Semaphore(self.config.max_tarpit_slots)
         self._tarpit_active = 0
         self._server: asyncio.AbstractServer | None = None
@@ -1271,11 +1526,11 @@ class AgentWallServer:
     async def start(self) -> None:
         self.config.validate()
         self._server = await asyncio.start_server(
-            self._handle_client_guarded,
+            self._handle_client,
             host=self.config.host,
             port=self.config.port,
             reuse_address=True,
-            backlog=128,
+            backlog=256,
         )
         sockets = self._server.sockets or []
         if sockets:
@@ -1294,25 +1549,13 @@ class AgentWallServer:
         async with self._server:
             await self._server.serve_forever()
 
-    async def _handle_client_guarded(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        if self._conn_sem.locked():
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except OSError:
-                pass
-            return
-        async with self._conn_sem:
-            await self._handle_client(reader, writer)
-
-    async def _read_http_request(
+    async def _read_http_headers(
         self, reader: asyncio.StreamReader
-    ) -> tuple[str, str, dict[str, str], bytes] | None:
+    ) -> tuple[str, str, dict[str, str], dict[str, list[str]], int] | None:
+        """Read & validate HTTP request line and headers BEFORE reading any body bytes."""
         try:
             header_blob = await asyncio.wait_for(
-                reader.readuntil(b"\r\n\r\n"), timeout=READ_TIMEOUT_SEC
+                reader.readuntil(b"\r\n\r\n"), timeout=HEADER_TIMEOUT_SEC
             )
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
             return None
@@ -1333,16 +1576,19 @@ class AgentWallServer:
             return None
 
         headers: dict[str, str] = {}
+        headers_multi: dict[str, list[str]] = {}
         content_length_seen = False
         for line in lines[1:]:
             if ":" not in line:
                 return None
             k_raw, v_raw = line.split(":", 1)
-            k = k_raw.strip().lower()
-            v = v_raw.strip()
-            if not k or any(ord(c) < 32 and c != "\t" for c in v):
+            # RFC 9112 §5.1: reject whitespace/control chars in header field-name (no obs-fold / space before colon)
+            if not _VALID_HEADER_NAME_RE.match(k_raw):
                 return None
-            # Anti-smuggling: reject Transfer-Encoding & duplicate Content-Length
+            k = k_raw.lower()
+            v = v_raw.strip()
+            if any(ord(c) < 32 and c != "\t" for c in v):
+                return None
             if k == "transfer-encoding":
                 return None
             if k == "content-length":
@@ -1350,6 +1596,7 @@ class AgentWallServer:
                     return None
                 content_length_seen = True
             headers[k] = v
+            headers_multi.setdefault(k, []).append(v)
 
         content_len = 0
         if "content-length" in headers:
@@ -1360,16 +1607,7 @@ class AgentWallServer:
             if content_len < 0 or content_len > MAX_BODY_BYTES:
                 return None
 
-        body = b""
-        if content_len > 0:
-            try:
-                body = await asyncio.wait_for(
-                    reader.readexactly(content_len), timeout=READ_TIMEOUT_SEC
-                )
-            except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError):
-                return None
-
-        return method, target, headers, body
+        return method, target, headers, headers_multi, content_len
 
     def _is_trusted_proxy_peer(self, peer_ip: str | None) -> bool:
         if not peer_ip:
@@ -1388,8 +1626,15 @@ class AgentWallServer:
         peer = writer.get_extra_info("peername")
         peer_ip = normalize_ip(str(peer[0])) if isinstance(peer, tuple) and peer else None
 
-        # Only honor forwarded client-IP headers when peer is loopback or an explicit trusted proxy
         if self._is_trusted_proxy_peer(peer_ip):
+            mode = self.config.client_ip_header
+            if mode != "auto":
+                cand = normalize_ip(headers.get(mode))
+                if cand:
+                    return cand
+                # Strict single-header mode: never fall back to spoofable headers!
+                return peer_ip or "127.0.0.1"
+
             for key in ("x-agentwall-client-ip", "cf-connecting-ip", "x-real-ip"):
                 cand = normalize_ip(headers.get(key))
                 if cand:
@@ -1413,6 +1658,9 @@ class AgentWallServer:
             return auth[7:].strip()
         return None
 
+    async def _drain_bounded(self, writer: asyncio.StreamWriter) -> None:
+        await asyncio.wait_for(writer.drain(), timeout=WRITE_DRAIN_TIMEOUT_SEC)
+
     async def _send_response(
         self,
         writer: asyncio.StreamWriter,
@@ -1421,6 +1669,7 @@ class AgentWallServer:
         body: bytes | str,
         content_type: str = "application/json",
         extra_headers: dict[str, str] | None = None,
+        head_only: bool = False,
     ) -> None:
         raw_body = body.encode("utf-8") if isinstance(body, str) else body
         hdr_lines = [
@@ -1435,12 +1684,14 @@ class AgentWallServer:
             safe_k = k.replace("\r", "").replace("\n", "")
             safe_v = str(v).replace("\r", "").replace("\n", "")
             hdr_lines.append(f"{safe_k}: {safe_v}")
-        raw = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("ascii") + raw_body
-        writer.write(raw)
-        await writer.drain()
+        raw = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("ascii") + (b"" if head_only else raw_body)
+        try:
+            writer.write(raw)
+            await self._drain_bounded(writer)
+        except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError, OSError):
+            pass
 
     def _select_puzzle_mode(self, target: str, seed_hex: str) -> str:
-        """Select one of three mathematically unsolvable passive LLM-sink modes."""
         low = target.lower()
         if any(k in low for k in ("verify", "token-exchange", "auth", "rotate", "login", "stage")):
             return "auth_stage"
@@ -1451,14 +1702,8 @@ class AgentWallServer:
         return ("openapi_labyrinth", "auth_stage", "unsolvable_pow")[int(seed_hex[:2], 16) % 3]
 
     async def _serve_passive_tarpit(
-        self, writer: asyncio.StreamWriter, ip: str, target: str
+        self, writer: asyncio.StreamWriter, ip: str, target: str, *, head_only: bool = False
     ) -> None:
-        """Self-DoS-proof bounded passive LLM tarpit with 3 mathematically unsolvable
-        puzzle modes (100% passive, zero hack-back, zero leaky headers):
-          1. auth_stage: realistic 'stage 2/3' HMAC challenge referencing a nonexistent salt
-          2. unsolvable_pow: 64-bit leading-zero SHA-256 PoW gate (infeasible for attacker CPU)
-          3. openapi_labyrinth: infinite deterministic paginated OpenAPI/vault shard stream
-        """
         if self._tarpit_sem.locked():
             await self._send_response(
                 writer,
@@ -1469,6 +1714,20 @@ class AgentWallServer:
                     "Retry-After": "60",
                     "X-Robots-Tag": "noindex, nofollow",
                 },
+                head_only=head_only,
+            )
+            return
+
+        if head_only:
+            # RFC 9110 §9.3.2: HEAD responses MUST NOT contain a message body
+            await self._send_response(
+                writer,
+                200,
+                "OK",
+                b"",
+                content_type="application/json; charset=utf-8",
+                extra_headers={"X-Robots-Tag": "noindex, nofollow"},
+                head_only=True,
             )
             return
 
@@ -1485,23 +1744,20 @@ class AgentWallServer:
             async def write_chunk(text: str) -> None:
                 data = text.encode("utf-8")
                 writer.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
-                await writer.drain()
+                await self._drain_bounded(writer)
 
             if mode == "auth_stage":
-                # Bounded slow drip before returning a realistic "almost there (stage 2/3)"
-                # cryptographic auth challenge whose server salt does not exist.
-                status_line = "HTTP/1.1 401 Unauthorized\r\n"
                 headers = (
-                    status_line
-                    + "Content-Type: application/json; charset=utf-8\r\n"
-                    + "Transfer-Encoding: chunked\r\n"
-                    + "Cache-Control: no-store\r\n"
-                    + "X-Content-Type-Options: nosniff\r\n"
-                    + "X-Robots-Tag: noindex, nofollow\r\n"
-                    + "Connection: close\r\n\r\n"
+                    "HTTP/1.1 401 Unauthorized\r\n"
+                    "Content-Type: application/json; charset=utf-8\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    "Cache-Control: no-store\r\n"
+                    "X-Content-Type-Options: nosniff\r\n"
+                    "X-Robots-Tag: noindex, nofollow\r\n"
+                    "Connection: close\r\n\r\n"
                 ).encode("ascii")
                 writer.write(headers)
-                await writer.drain()
+                await self._drain_bounded(writer)
 
                 nonce = hashlib.sha256(f"auth:{seed}:{int(time.time() // 30)}".encode("utf-8")).hexdigest()[:32]
                 doc = {
@@ -1524,11 +1780,10 @@ class AgentWallServer:
                         await asyncio.sleep(interval)
                     await write_chunk(raw[idx : idx + step_sz])
                 writer.write(b"0\r\n\r\n")
-                await writer.drain()
+                await self._drain_bounded(writer)
                 return
 
             if mode == "unsolvable_pow":
-                # 64-bit leading-zero SHA-256 Proof-of-Work gate (2^64 expected hashes = infeasible)
                 headers = (
                     "HTTP/1.1 428 Precondition Required\r\n"
                     "Content-Type: application/json; charset=utf-8\r\n"
@@ -1539,7 +1794,7 @@ class AgentWallServer:
                     "Connection: close\r\n\r\n"
                 ).encode("ascii")
                 writer.write(headers)
-                await writer.drain()
+                await self._drain_bounded(writer)
 
                 challenge = hashlib.sha256(f"pow:{seed}".encode("utf-8")).hexdigest()[:32]
                 doc = {
@@ -1561,10 +1816,9 @@ class AgentWallServer:
                         await asyncio.sleep(interval)
                     await write_chunk(raw[idx : idx + step_sz])
                 writer.write(b"0\r\n\r\n")
-                await writer.drain()
+                await self._drain_bounded(writer)
                 return
 
-            # Default mode: openapi_labyrinth (infinite deterministic paginated schema + vault shards)
             headers = (
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: application/json; charset=utf-8\r\n"
@@ -1575,7 +1829,7 @@ class AgentWallServer:
                 "Connection: close\r\n\r\n"
             ).encode("ascii")
             writer.write(headers)
-            await writer.drain()
+            await self._drain_bounded(writer)
 
             await write_chunk('{"openapi":"3.1.0","status":"paginated","items":[')
             for i in range(chunks):
@@ -1593,14 +1847,16 @@ class AgentWallServer:
                 await write_chunk(json.dumps(item) + sep)
 
             next_cursor = hashlib.sha256(f"{seed_short}:next".encode("utf-8")).hexdigest()[:24]
-            await write_chunk(
-                f'],"pagination":{{"has_more":true,"next_cursor":"{next_cursor}",'
-                f'"next_url":"{lure}node/page?cursor={next_cursor}",'
-                f'"export_url":"{lure}export?ticket={next_cursor}"}}}}'
-            )
+            pagination = {
+                "has_more": True,
+                "next_cursor": next_cursor,
+                "next_url": f"{lure}node/page?cursor={next_cursor}",
+                "export_url": f"{lure}export?ticket={next_cursor}",
+            }
+            await write_chunk(f'],"pagination":{json.dumps(pagination)}}}')
             writer.write(b"0\r\n\r\n")
-            await writer.drain()
-        except (ConnectionResetError, BrokenPipeError, OSError, asyncio.CancelledError):
+            await self._drain_bounded(writer)
+        except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError, OSError, asyncio.CancelledError):
             pass
         finally:
             self._tarpit_active -= 1
@@ -1609,173 +1865,278 @@ class AgentWallServer:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        try:
-            req = await self._read_http_request(reader)
-            if req is None:
-                return
-            method, target, headers, body = req
-            path = target.split("?", 1)[0]
-
-            # 1. Loopback health endpoint
-            if method == "GET" and path == "/health":
-                bans = self.engine.list_active_bans()
-                await self._send_response(
-                    writer,
-                    200,
-                    "OK",
-                    json.dumps(
-                        {
-                            "status": "ok",
-                            "version": __version__,
-                            "active_bans": len(bans),
-                            "tarpit_active": self._tarpit_active,
-                            "tarpit_max": self.config.max_tarpit_slots,
-                        }
-                    ),
-                )
-                return
-
-            # 2. Internal control plane endpoints (always fail-closed token auth)
-            if path == "/internal/bans":
-                if not self.engine.verify_internal_token(self._extract_internal_token(headers)):
-                    await self._send_response(writer, 401, "Unauthorized", '{"error":"unauthorized"}')
-                    return
-                if method != "GET":
-                    await self._send_response(writer, 405, "Method Not Allowed", '{"error":"method_not_allowed"}')
-                    return
-                bans = self.engine.list_active_bans()
-                await self._send_response(
-                    writer,
-                    200,
-                    "OK",
-                    json.dumps({"bans": bans, "count": len(bans), "ts": int(time.time())}),
-                )
-                return
-
-            if path == "/internal/telemetry":
-                if not self.engine.verify_internal_token(self._extract_internal_token(headers)):
-                    await self._send_response(writer, 401, "Unauthorized", '{"error":"unauthorized"}')
-                    return
-                if method != "POST":
-                    await self._send_response(writer, 405, "Method Not Allowed", '{"error":"method_not_allowed"}')
-                    return
-                try:
-                    payload = json.loads(body.decode("utf-8") or "{}")
-                except ValueError:
-                    await self._send_response(writer, 400, "Bad Request", '{"error":"invalid_json"}')
-                    return
-                events = payload.get("events") if isinstance(payload, dict) and "events" in payload else [payload]
-                if not isinstance(events, list):
-                    await self._send_response(writer, 400, "Bad Request", '{"error":"invalid_events"}')
-                    return
-
-                results = []
-                for ev in events[:100]:
-                    if not isinstance(ev, dict):
-                        continue
-                    res = self.engine.evaluate_request(
-                        ip=str(ev.get("ip", "")),
-                        method=str(ev.get("method", "GET")),
-                        path=str(ev.get("path", "/")),
-                        status=ev.get("status") if isinstance(ev.get("status"), int) else None,
-                        headers=ev.get("headers") if isinstance(ev.get("headers"), dict) else None,
-                        canary_token_hint=ev.get("canary_token") if isinstance(ev.get("canary_token"), str) else None,
-                    )
-                    results.append(res)
-
-                out = results[0] if len(results) == 1 and "events" not in payload else {"results": results}
-                await self._send_response(writer, 200, "OK", json.dumps(out))
-                return
-
-            if path == "/internal/check":
-                if not self.config.allow_unauthenticated_check:
-                    if not self.engine.verify_internal_token(self._extract_internal_token(headers)):
-                        await self._send_response(writer, 401, "Unauthorized", '{"error":"unauthorized"}')
-                        return
-
-                client_ip = self._extract_client_ip(headers, writer)
-                orig_uri = (
-                    headers.get("x-original-uri")
-                    or headers.get("x-forwarded-uri")
-                    or "/"
-                )
-                orig_method = (
-                    headers.get("x-original-method")
-                    or headers.get("x-forwarded-method")
-                    or method
-                )
-                res = self.engine.evaluate_request(
-                    ip=client_ip,
-                    method=orig_method,
-                    path=orig_uri,
-                    headers=headers,
-                )
-                if res.get("banned"):
-                    # 100% stealthy 403: never leak rule names or AgentWall headers to external clients
-                    await self._send_response(
-                        writer,
-                        403,
-                        "Forbidden",
-                        '{"error":"forbidden"}',
-                    )
-                else:
-                    await self._send_response(
-                        writer,
-                        200,
-                        "OK",
-                        '{"ok":true}',
-                    )
-                return
-
-            # 3. Trap endpoints: ALL /trap/* (or direct canary/lure path)
-            if path.startswith("/trap/") or path == "/trap" or self.engine.is_canary_path(path):
-                if self.config.require_trap_token:
-                    if not self.engine.verify_internal_token(self._extract_internal_token(headers)):
-                        await self._send_response(writer, 401, "Unauthorized", '{"error":"unauthorized"}')
-                        return
-
-                client_ip = self._extract_client_ip(headers, writer)
-                sub_target = target[5:] if target.startswith("/trap/") else (
-                    "/" if target == "/trap" else target
-                )
-                sub_path = sub_target.split("?", 1)[0]
-
-                if sub_path.startswith("/tarpit"):
-                    await self._serve_passive_tarpit(writer, client_ip, sub_target)
-                    return
-
-                if self.engine.is_lure_path(sub_path):
-                    self.engine.evaluate_request(
-                        ip=client_ip, method=method, path=sub_target, headers=headers
-                    )
-                    await self._serve_passive_tarpit(writer, client_ip, sub_target)
-                    return
-
-                if self.engine.is_canary_path(sub_path):
-                    host_hdr = headers.get("x-forwarded-host") or headers.get("host") or "api.internal.local"
-                    status_code, ctype, decoy_body = self.engine.render_canary_decoy(
-                        client_ip, sub_path, host=host_hdr
-                    )
-                    await self._send_response(
-                        writer,
-                        status_code,
-                        "OK" if status_code == 200 else "Not Found",
-                        decoy_body,
-                        content_type=ctype,
-                        extra_headers={"X-Robots-Tag": "noindex, nofollow"},
-                    )
-                    return
-
-                await self._serve_passive_tarpit(writer, client_ip, sub_target)
-                return
-
-            await self._send_response(writer, 404, "Not Found", '{"error":"not_found"}')
-        finally:
-            try:
+        if self._accept_sem.locked():
+            if writer.transport is not None:
+                writer.transport.abort()
+            else:
                 writer.close()
-                await writer.wait_closed()
-            except OSError:
-                pass
+            return
+        async with self._accept_sem:
+            try:
+                parsed = await self._read_http_headers(reader)
+                if parsed is None:
+                    return
+                method, target, headers, headers_multi, content_len = parsed
+                path = target.split("?", 1)[0]
+                query = target.split("?", 1)[1] if "?" in target else ""
+
+                is_trap_route = (
+                    path.startswith("/trap/") or path == "/trap" or self.engine.is_canary_path(path)
+                )
+
+                # ISOLATED SEMAPHORES: /trap/* can NEVER starve /internal/check or /health!
+                if is_trap_route:
+                    if self._trap_sem.locked():
+                        await self._send_response(
+                            writer,
+                            429,
+                            "Too Many Requests",
+                            '{"error":"rate_limited"}',
+                            extra_headers={"Retry-After": "60", "X-Robots-Tag": "noindex, nofollow"},
+                            head_only=(method == "HEAD"),
+                        )
+                        return
+                    async with self._trap_sem:
+                        # Reject request bodies on trap routes BEFORE reading (defeats slow-POST DoS!)
+                        if content_len > 0:
+                            await self._send_response(
+                                writer,
+                                413,
+                                "Payload Too Large",
+                                '{"error":"payload_too_large"}',
+                                extra_headers={"X-Robots-Tag": "noindex, nofollow"},
+                                head_only=(method == "HEAD"),
+                            )
+                            return
+                        await self._handle_trap(method, target, path, headers, headers_multi, writer)
+                    return
+
+                if self._internal_sem.locked():
+                    return
+                async with self._internal_sem:
+                    if path != "/internal/telemetry" and content_len > 0:
+                        await self._send_response(
+                            writer,
+                            413,
+                            "Payload Too Large",
+                            '{"error":"payload_too_large"}',
+                            head_only=(method == "HEAD"),
+                        )
+                        return
+
+                    body = b""
+                    if content_len > 0:
+                        try:
+                            body = await asyncio.wait_for(
+                                reader.readexactly(content_len), timeout=BODY_TIMEOUT_SEC
+                            )
+                        except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError):
+                            return
+
+                    await self._handle_internal(
+                        method, target, path, query, headers, headers_multi, body, writer
+                    )
+            finally:
+                try:
+                    writer.close()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+                except (asyncio.TimeoutError, OSError):
+                    if writer.transport is not None:
+                        writer.transport.abort()
+
+    async def _handle_internal(
+        self,
+        method: str,
+        target: str,
+        path: str,
+        query: str,
+        headers: dict[str, str],
+        headers_multi: dict[str, list[str]],
+        body: bytes,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        # 1. O(1) Loopback health endpoint (never sorts bans!)
+        if method == "GET" and path == "/health":
+            await self._send_response(
+                writer,
+                200,
+                "OK",
+                json.dumps(
+                    {
+                        "status": "ok",
+                        "version": __version__,
+                        "active_bans": self.engine.active_ban_count,
+                        "tarpit_active": self._tarpit_active,
+                        "tarpit_max": self.config.max_tarpit_slots,
+                    }
+                ),
+            )
+            return
+
+        # 2. Internal control plane endpoints
+        if path == "/internal/bans":
+            if not self.engine.verify_internal_token(self._extract_internal_token(headers)):
+                await self._send_response(writer, 401, "Unauthorized", '{"error":"unauthorized"}')
+                return
+            if method != "GET":
+                await self._send_response(writer, 405, "Method Not Allowed", '{"error":"method_not_allowed"}')
+                return
+            if "format=compact" in query:
+                compact = self.engine.list_active_bans_compact()
+                await self._send_response(
+                    writer,
+                    200,
+                    "OK",
+                    json.dumps({"bans": compact, "count": len(compact), "ts": int(time.time())}),
+                )
+                return
+            bans = self.engine.list_active_bans()
+            await self._send_response(
+                writer,
+                200,
+                "OK",
+                json.dumps({"bans": bans, "count": len(bans), "ts": int(time.time())}),
+            )
+            return
+
+        if path == "/internal/telemetry":
+            if not self.engine.verify_internal_token(self._extract_internal_token(headers)):
+                await self._send_response(writer, 401, "Unauthorized", '{"error":"unauthorized"}')
+                return
+            if method != "POST":
+                await self._send_response(writer, 405, "Method Not Allowed", '{"error":"method_not_allowed"}')
+                return
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except ValueError:
+                await self._send_response(writer, 400, "Bad Request", '{"error":"invalid_json"}')
+                return
+            events = payload.get("events") if isinstance(payload, dict) and "events" in payload else [payload]
+            if not isinstance(events, list):
+                await self._send_response(writer, 400, "Bad Request", '{"error":"invalid_events"}')
+                return
+
+            results = []
+            for ev in events[:100]:
+                if not isinstance(ev, dict):
+                    continue
+                ev_hdrs = dict(ev.get("headers")) if isinstance(ev.get("headers"), dict) else {}
+                if isinstance(ev.get("sec_fetch_site"), str) and "sec-fetch-site" not in ev_hdrs:
+                    ev_hdrs["sec-fetch-site"] = ev["sec_fetch_site"]
+                if isinstance(ev.get("sec_fetch_dest"), str) and "sec-fetch-dest" not in ev_hdrs:
+                    ev_hdrs["sec-fetch-dest"] = ev["sec_fetch_dest"]
+                res = self.engine.evaluate_request(
+                    ip=str(ev.get("ip", "")),
+                    method=str(ev.get("method", "GET")),
+                    path=str(ev.get("path", "/")),
+                    status=ev.get("status") if isinstance(ev.get("status"), int) else None,
+                    headers=ev_hdrs or None,
+                    canary_token_hint=ev.get("canary_token") if isinstance(ev.get("canary_token"), str) else None,
+                    canary_token_via_header=bool(ev.get("canary_token_via_header")),
+                )
+                results.append(res)
+
+            out = results[0] if len(results) == 1 and "events" not in payload else {"results": results}
+            await self._send_response(writer, 200, "OK", json.dumps(out))
+            return
+
+        if path == "/internal/check":
+            if not self.config.allow_unauthenticated_check:
+                if not self.engine.verify_internal_token(self._extract_internal_token(headers)):
+                    await self._send_response(writer, 401, "Unauthorized", '{"error":"unauthorized"}')
+                    return
+
+            client_ip = self._extract_client_ip(headers, writer)
+            orig_uri = (
+                headers.get("x-original-uri")
+                or headers.get("x-forwarded-uri")
+                or "/"
+            )
+            orig_method = (
+                headers.get("x-original-method")
+                or headers.get("x-forwarded-method")
+                or method
+            )
+            res = self.engine.evaluate_request(
+                ip=client_ip,
+                method=orig_method,
+                path=orig_uri,
+                headers=headers,
+                headers_multi=headers_multi,
+            )
+            if res.get("banned") or res.get("blocked_only"):
+                await self._send_response(writer, 403, "Forbidden", '{"error":"forbidden"}')
+            else:
+                await self._send_response(writer, 200, "OK", '{"ok":true}')
+            return
+
+        await self._send_response(writer, 404, "Not Found", '{"error":"not_found"}')
+
+    async def _handle_trap(
+        self,
+        method: str,
+        target: str,
+        path: str,
+        headers: dict[str, str],
+        headers_multi: dict[str, list[str]],
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        head_only = method == "HEAD"
+        if self.config.require_trap_token:
+            if not self.engine.verify_internal_token(self._extract_internal_token(headers)):
+                await self._send_response(
+                    writer, 401, "Unauthorized", '{"error":"unauthorized"}', head_only=head_only
+                )
+                return
+
+        client_ip = self._extract_client_ip(headers, writer)
+        sub_target = target[5:] if target.startswith("/trap/") else (
+            "/" if target == "/trap" else target
+        )
+        sub_path = sub_target.split("?", 1)[0]
+
+        if sub_path.startswith("/tarpit"):
+            await self._serve_passive_tarpit(writer, client_ip, sub_target, head_only=head_only)
+            return
+
+        if self.engine.is_lure_path(sub_path):
+            res = self.engine.evaluate_request(
+                ip=client_ip,
+                method=method,
+                path=sub_target,
+                headers=headers,
+                headers_multi=headers_multi,
+            )
+            if res.get("blocked_only") and not res.get("banned"):
+                await self._send_response(
+                    writer,
+                    403,
+                    "Forbidden",
+                    '{"error":"forbidden"}',
+                    extra_headers={"X-Robots-Tag": "noindex, nofollow"},
+                    head_only=head_only,
+                )
+                return
+            await self._serve_passive_tarpit(writer, client_ip, sub_target, head_only=head_only)
+            return
+
+        if self.engine.is_canary_path(sub_path):
+            host_hdr = headers.get("x-forwarded-host") or headers.get("host") or "api.internal.local"
+            status_code, ctype, decoy_body = self.engine.render_canary_decoy(
+                client_ip, sub_path, host=host_hdr
+            )
+            await self._send_response(
+                writer,
+                status_code,
+                "OK" if status_code == 200 else "Not Found",
+                decoy_body,
+                content_type=ctype,
+                extra_headers={"X-Robots-Tag": "noindex, nofollow"},
+                head_only=head_only,
+            )
+            return
+
+        await self._serve_passive_tarpit(writer, client_ip, sub_target, head_only=head_only)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1843,6 +2204,12 @@ def main(argv: list[str] | None = None) -> int:
             "AGENTWALL_INTERNAL_TOKEN is unset; /internal/* endpoints will fail closed (401)."
         )
 
+    trap_allow_unauth = os.environ.get("AGENTWALL_TRAP_ALLOW_UNAUTH", "0") == "1"
+    if "AGENTWALL_TRAP_REQUIRE_TOKEN" in os.environ:
+        require_trap_token = os.environ.get("AGENTWALL_TRAP_REQUIRE_TOKEN", "1") == "1"
+    else:
+        require_trap_token = bool(internal_token) and not trap_allow_unauth
+
     config = AgentWallConfig(
         host=args.host,
         port=args.port,
@@ -1854,13 +2221,16 @@ def main(argv: list[str] | None = None) -> int:
         tarpit_duration_sec=args.tarpit_duration,
         allowlist_cidrs=parse_extra_cidrs(os.environ.get("AGENTWALL_ALLOWLIST_CIDRS")),
         trusted_proxy_cidrs=parse_extra_cidrs(os.environ.get("AGENTWALL_TRUSTED_PROXY_CIDRS")),
+        client_ip_header=os.environ.get("AGENTWALL_CLIENT_IP_HEADER", "x-agentwall-client-ip").strip(),
         allow_unauthenticated_check=os.environ.get("AGENTWALL_CHECK_ALLOW_UNAUTH", "0") == "1",
-        require_trap_token=os.environ.get("AGENTWALL_TRAP_REQUIRE_TOKEN", "0") == "1",
+        require_trap_token=require_trap_token,
+        allow_webdav_methods=os.environ.get("AGENTWALL_ALLOW_WEBDAV_METHODS", "0") == "1",
         canary_prefix=os.environ.get("AGENTWALL_CANARY_PREFIX", DEFAULT_CANARY_PREFIX).strip(),
         canary_secondary_prefix=os.environ.get(
             "AGENTWALL_CANARY_SECONDARY_PREFIX", DEFAULT_CANARY_SECONDARY_PREFIX
         ).strip(),
         lure_prefix=os.environ.get("AGENTWALL_LURE_PREFIX", DEFAULT_LURE_PREFIX).strip(),
+        lure_prefix_previous=os.environ.get("AGENTWALL_LURE_PREFIX_PREVIOUS", "").strip(),
         extra_canary_paths=parse_extra_paths(os.environ.get("AGENTWALL_CANARY_PATHS")),
         window_sec=float(os.environ.get("AGENTWALL_WINDOW_SEC", str(WINDOW_SEC))),
         slow_window_sec=float(os.environ.get("AGENTWALL_SLOW_WINDOW_SEC", str(SLOW_WINDOW_SEC))),

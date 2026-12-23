@@ -1,21 +1,12 @@
 /**
  * AgentWall Cloudflare Worker (zero-VPS edge edition for Vercel, Fly.io, Railway, Pages, etc.).
  *
- * Runs 100% on Web Standards (Web Crypto API) with zero dependencies:
- * - Intercepts dead recon paths (/.env, /.git/config, /swagger-internal.json, etc.)
- *   and mints per-IP stealth HMAC-SHA256 honeytokens using your REAL API key prefix
- *   (zero "canary" giveaway strings, 0% false positives on real customer keys).
- * - Verifies stealth honeytokens in constant time across Authorization, X-API-Key,
- *   X-Auth-Token, Cookie, and URL query strings.
- * - Optional Cloudflare KV binding (`AGENTWALL_BANS`) persists 7-day bans globally at the edge.
- * - Serves mathematically unsolvable passive LLM sinks (stage 2/3 auth challenge & 64-bit PoW)
- *   when an attacker follows your secret randomized `AGENTWALL_LURE_PREFIX`.
- *
- * Wrangler bindings / secrets:
- *   - env.AGENTWALL_HMAC_SECRET (required secret, 32+ random bytes)
- *   - env.AGENTWALL_CANARY_PREFIX (optional, default "ak_live_")
- *   - env.AGENTWALL_LURE_PREFIX (optional, default "/_ops/v2/")
- *   - env.AGENTWALL_BANS (optional KVNamespace for global edge ban persistence)
+ * Security invariants (Web Standards / Web Crypto API only, zero dependencies):
+ * - Caches imported CryptoKey per secret & caps candidate HMAC verifications (defeats Edge CPU 1102 DoS)
+ * - Strict lurePrefix validation (prevents AGENTWALL_LURE_PREFIX="/" homepage self-DoS)
+ * - Cross-site passive subresource guard (Sec-Fetch-Site/Dest prevents <img src=...> ban weaponization)
+ * - Protected IP check + in-isolate KV write debounce (protects KV write quota & prevents self-lockout)
+ * - Stealth self-verifying HMAC-SHA256 honeytokens with 0% false positives on real production keys
  */
 
 const CANARY_PATHS = new Set([
@@ -38,8 +29,15 @@ const CANARY_PATHS = new Set([
   "/server-status",
 ]);
 
+const DEFAULT_LURE_PREFIX = "/_ops/v2/";
 const BAN_TTL_SEC = 7 * 86400;
+const MAX_TOKEN_CANDIDATES = 16;
+const MAX_TOKEN_SCAN_BYTES = 4096;
 const encoder = new TextEncoder();
+
+// Per-isolate caches (CryptoKey avoids re-importing HMAC key per candidate; recentKvBans debounces KV writes)
+const _keyCache = new Map();
+const _recentKvBans = new Map();
 
 function toHex(buf) {
   return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -54,16 +52,34 @@ function timingSafeEqualStr(a, b) {
   return diff === 0;
 }
 
+async function getCryptoKey(secret) {
+  let key = _keyCache.get(secret);
+  if (!key) {
+    if (_keyCache.size > 16) _keyCache.clear();
+    key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    _keyCache.set(secret, key);
+  }
+  return key;
+}
+
 async function hmacHex(secret, message) {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
+  const key = await getCryptoKey(secret);
   const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(message));
   return toHex(sig);
+}
+
+export function normalizeLurePrefix(raw) {
+  const cleaned = `/${String(raw || DEFAULT_LURE_PREFIX).trim().replace(/^\/+|\/+$/g, "")}/`.replace(/\/{2,}/g, "/");
+  if (!/^\/[A-Za-z0-9/_-]{2,64}\/$/.test(cleaned) || cleaned.includes("..")) {
+    return DEFAULT_LURE_PREFIX;
+  }
+  return cleaned;
 }
 
 export function normalizeMatchPath(rawPath) {
@@ -75,6 +91,57 @@ export function normalizeMatchPath(rawPath) {
   }
   const collapsed = decoded.replace(/\/{2,}/g, "/").trim();
   return (collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed).toLowerCase();
+}
+
+export function normalizeIp(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1);
+  const pct = s.indexOf("%");
+  if (pct !== -1) s = s.slice(0, pct);
+  if (s.toLowerCase().startsWith("::ffff:") && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(s.slice(7))) {
+    return s.slice(7);
+  }
+  if (s.includes(":")) {
+    try {
+      const canon = new URL(`http://[${s}]`).hostname.slice(1, -1).toLowerCase();
+      const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canon);
+      if (mappedHex) {
+        const hi = parseInt(mappedHex[1], 16);
+        const lo = parseInt(mappedHex[2], 16);
+        return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      }
+      return canon;
+    } catch {
+      return s.toLowerCase();
+    }
+  }
+  return s.toLowerCase();
+}
+
+export function isProtectedIp(raw) {
+  const ip = normalizeIp(raw);
+  if (!ip || ip === "unknown" || ip === "::1" || ip === "::") return true;
+  if (
+    ip.startsWith("0.") ||
+    ip.startsWith("127.") ||
+    ip.startsWith("10.") ||
+    ip.startsWith("192.168.") ||
+    ip.startsWith("169.254.")
+  ) {
+    return true;
+  }
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)) return true;
+  if (/^fe[89ab][0-9a-f]:/.test(ip) || ip.startsWith("fc") || ip.startsWith("fd")) return true;
+  return false;
+}
+
+function isCrossSiteGetOrHead(request) {
+  const m = String(request.method || "GET").toUpperCase();
+  if (m !== "GET" && m !== "HEAD") return false;
+  const site = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+  return site === "cross-site";
 }
 
 export async function mintStealthHoneytoken(secret, ip, prefix = "ak_live_") {
@@ -97,25 +164,58 @@ function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export async function findVerifiedHoneytoken(request, secret, prefix = "ak_live_") {
-  const rx = new RegExp(`${escapeRegex(prefix)}[0-9a-f]{32}`, "g");
-  const values = [
-    request.url,
-    request.headers.get("authorization") || "",
-    request.headers.get("x-api-key") || "",
-    request.headers.get("x-auth-token") || "",
-    request.headers.get("cookie") || "",
-  ];
+async function _scanWorkerValues(values, rx, secret, prefix) {
+  const seen = new Set();
+  let checked = 0;
   for (const val of values) {
-    const matches = val.match(rx);
+    if (!val) continue;
+    const matches = val.slice(0, MAX_TOKEN_SCAN_BYTES).match(rx);
     if (!matches) continue;
     for (const tok of matches) {
+      if (seen.has(tok)) continue;
+      seen.add(tok);
+      if (checked >= MAX_TOKEN_CANDIDATES) return null;
+      checked += 1;
       if (await verifyStealthHoneytoken(secret, tok, prefix)) {
         return tok;
       }
     }
   }
   return null;
+}
+
+export async function findVerifiedHoneytoken(request, secret, prefix = "ak_live_") {
+  const rx = new RegExp(`(?<![A-Za-z0-9_])${escapeRegex(prefix)}[0-9a-f]{32}(?![0-9a-fA-F])`, "g");
+  // Unforgeable auth headers FIRST with dedicated budget
+  const authHeaderValues = [
+    request.headers.get("authorization") || "",
+    request.headers.get("proxy-authorization") || "",
+    request.headers.get("x-api-key") || "",
+    request.headers.get("x-auth-token") || "",
+  ];
+  const authTok = await _scanWorkerValues(authHeaderValues, rx, secret, prefix);
+  if (authTok) return { token: authTok, viaHeader: true };
+
+  const urlValues = [
+    request.url || "",
+    request.headers.get("cookie") || "",
+    request.headers.get("referer") || "",
+  ];
+  const urlTok = await _scanWorkerValues(urlValues, rx, secret, prefix);
+  if (urlTok) return { token: urlTok, viaHeader: false };
+  return null;
+}
+
+function writeKvBanDebounced(env, ctx, ip, reason) {
+  if (!env.AGENTWALL_BANS || isProtectedIp(ip)) return;
+  const now = Date.now();
+  const prev = _recentKvBans.get(ip);
+  if (prev && now - prev < 60_000) return;
+  if (_recentKvBans.size > 4096) _recentKvBans.clear();
+  _recentKvBans.set(ip, now);
+  ctx.waitUntil(
+    env.AGENTWALL_BANS.put(`ban:${ip}`, reason, { expirationTtl: BAN_TTL_SEC })
+  );
 }
 
 function stealthHeaders(contentType = "application/json; charset=utf-8") {
@@ -131,21 +231,20 @@ export default {
   async fetch(request, env, ctx) {
     const secret = String(env.AGENTWALL_HMAC_SECRET || "").trim();
     if (!secret) {
-      // Fail open if misconfigured so live traffic is never disrupted
       return fetch(request);
     }
 
     const prefix = String(env.AGENTWALL_CANARY_PREFIX || "ak_live_").trim() || "ak_live_";
-    const lureRaw = String(env.AGENTWALL_LURE_PREFIX || "/_ops/v2/").trim();
-    const lurePrefix = `/${lureRaw.replace(/^\/+|\/+$/g, "")}/`;
+    const lurePrefix = normalizeLurePrefix(env.AGENTWALL_LURE_PREFIX);
     const lureBase = lurePrefix.slice(0, -1).toLowerCase();
 
-    const ip = request.headers.get("cf-connecting-ip") || "unknown";
+    const ip = normalizeIp(request.headers.get("cf-connecting-ip") || "") || "unknown";
     const url = new URL(request.url);
     const normPath = normalizeMatchPath(url.pathname);
+    const crossSiteGetHead = isCrossSiteGetOrHead(request);
 
-    // 1. Check KV edge banlist (if configured)
-    if (env.AGENTWALL_BANS && ip !== "unknown") {
+    // 1. Check KV edge banlist (if configured & IP is not protected)
+    if (env.AGENTWALL_BANS && !isProtectedIp(ip)) {
       const banned = await env.AGENTWALL_BANS.get(`ban:${ip}`);
       if (banned) {
         return new Response('{"error":"forbidden"}', {
@@ -156,12 +255,10 @@ export default {
     }
 
     // 2. Cryptographically verified stealth honeytoken reuse -> instant 7d edge ban
-    const reusedTok = await findVerifiedHoneytoken(request, secret, prefix);
-    if (reusedTok) {
-      if (env.AGENTWALL_BANS && ip !== "unknown") {
-        ctx.waitUntil(
-          env.AGENTWALL_BANS.put(`ban:${ip}`, "honeytoken_reuse", { expirationTtl: BAN_TTL_SEC })
-        );
+    const reused = await findVerifiedHoneytoken(request, secret, prefix);
+    if (reused) {
+      if (!crossSiteGetHead || reused.viaHeader) {
+        writeKvBanDebounced(env, ctx, ip, "honeytoken_reuse");
       }
       return new Response('{"error":"forbidden"}', {
         status: 403,
@@ -169,13 +266,15 @@ export default {
       });
     }
 
-    // 3. Synthetic lure follow -> instant 7d ban + unsolvable passive LLM puzzle
+    // 3. Synthetic lure follow -> instant 7d ban (unless cross-site GET/HEAD) + unsolvable puzzle
     if (normPath === lureBase || normPath.startsWith(lurePrefix.toLowerCase())) {
-      if (env.AGENTWALL_BANS && ip !== "unknown") {
-        ctx.waitUntil(
-          env.AGENTWALL_BANS.put(`ban:${ip}`, "canary_lure_followed", { expirationTtl: BAN_TTL_SEC })
-        );
+      if (crossSiteGetHead) {
+        return new Response('{"error":"forbidden"}', {
+          status: 403,
+          headers: stealthHeaders(),
+        });
       }
+      writeKvBanDebounced(env, ctx, ip, "canary_lure_followed");
       const nonce = (await hmacHex(secret, `puzzle:${ip}:${normPath}`)).slice(0, 32);
       if (normPath.includes("export") || normPath.includes("backup")) {
         return new Response(
@@ -227,7 +326,6 @@ export default {
       );
     }
 
-    // 5. Clean user traffic passes untouched to origin
     return fetch(request);
   },
 };

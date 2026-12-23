@@ -30,10 +30,12 @@ umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+# Never inherit caller PYTHONPATH when invoked via sudo
+export PYTHONPATH="${REPO_ROOT}"
 
 MODE=""
 APPLY=0
+FORCE=0
 ROTATE_HMAC=0
 NO_RESTART=0
 ENV_FILE="${AGENTWALL_ENV_FILE:-/etc/agentwall/agentwall.env}"
@@ -42,7 +44,7 @@ OUT_DIR=""
 SERVICES_CSV=""
 
 # Hard-protected services that --lockdown will ALWAYS refuse to stop (anti-self-lockout)
-PROTECTED_SERVICES_RE='^(ssh|sshd|tailscaled|systemd-networkd|systemd-resolved|networking|NetworkManager|auditd|agentwall)(\.service)?$'
+PROTECTED_SERVICES_RE='^(ssh|sshd|ssh@[^[:space:]]+|sshd@[^[:space:]]+|tailscaled|systemd-networkd|systemd-resolved|networking|NetworkManager|auditd|agentwall|agentwall-sentinel|ufw|nftables|firewalld|dbus|dbus-broker|wg-quick@[a-zA-Z0-9._-]+)(\.service|\.socket|\.timer)?$'
 
 usage() {
   cat <<'EOF'
@@ -98,6 +100,10 @@ while [[ $# -gt 0 ]]; do
       APPLY=1
       shift
       ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
     --rotate-hmac)
       ROTATE_HMAC=1
       shift
@@ -144,7 +150,10 @@ import re, sys
 patterns = [
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:token|secret|password|passwd|api[_-]?key|auth|hmac)\s*[=:]\s*)[^\s\"'\'';,&]+"), r"\1[REDACTED]"),
-    (re.compile(r"(https?://[^/\s:@]+:)[^@\s/]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)(--(?:token|secret|password|passwd|api[-_]?key|auth[-_]?token|auth)\s+)[^\s\"'\'']+"), r"\1[REDACTED]"),
+    (re.compile(r"((?:^|\s)(?:-a|--pass(?:word)?)\s+)[^\s\"'\'']+"), r"\1[REDACTED]"),
+    (re.compile(r"((?:^|\s)-p)[^\s\"'\'']{3,}"), r"\1[REDACTED]"),
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:)[^@\s/]+@"), r"\1[REDACTED]@"),
 ]
 for line in sys.stdin:
     for rx, rep in patterns:
@@ -164,18 +173,34 @@ do_verify_audit() {
 do_snapshot() {
   local base_dir="$OUT_DIR"
   if [[ -z "$base_dir" ]]; then
-    if [[ "${EUID:-$(id -u)}" -eq 0 && -d /var/lib/agentwall-sentinel ]]; then
-      base_dir="/var/lib/agentwall-sentinel/snapshots"
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+      base_dir="/var/backups/agentwall-snapshots"
     else
       base_dir="${HOME:-/root}/.agentwall-snapshots"
     fi
   fi
 
-  # Refuse symlink traversal on target base directory
-  if [[ -L "$base_dir" ]]; then
-    echo "Refusing symlinked snapshot directory: $base_dir" >&2
-    exit 2
-  fi
+  # Verify no symlink traversal and (when running as root) strictly root-owned non-writable hierarchy
+  python3 - "$base_dir" <<'PYEOF'
+import os, stat, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if p.is_symlink():
+    print(f"Refusing symlinked snapshot directory: {p}", file=sys.stderr)
+    raise SystemExit(2)
+is_root = os.geteuid() == 0
+cur = p if p.is_absolute() else (Path.cwd() / p)
+# Check existing path and all existing ancestors
+for anc in (cur, *cur.parents):
+    if anc.exists() or anc.is_symlink():
+        st = os.lstat(anc)
+        if stat.S_ISLNK(st.st_mode):
+            print(f"Refusing symlink ancestor in snapshot path: {anc}", file=sys.stderr)
+            raise SystemExit(2)
+        if is_root and (st.st_uid != 0 or (st.st_mode & 0o022)):
+            print(f"Refusing non-root or group/world-writable snapshot path ancestor: {anc}", file=sys.stderr)
+            raise SystemExit(2)
+PYEOF
   mkdir -p -m 0700 "$base_dir"
   if [[ -L "$base_dir" ]]; then
     echo "Refusing symlinked snapshot directory: $base_dir" >&2
@@ -242,23 +267,34 @@ do_snapshot() {
     echo "=== RECENT LOGINS (last -n 20) ==="
     last -n 20 2>/dev/null || true
     echo ""
-    echo "=== AUDITD agentwall_web_exec EVENTS ==="
+    echo "=== AUDITD agentwall_web_exec EVENTS (REDACTED) ==="
     if command -v ausearch >/dev/null 2>&1; then
-      ausearch -k agentwall_web_exec -ts recent 2>/dev/null | tail -n 100 || echo "(no matching events)"
+      ausearch -k agentwall_web_exec -ts recent 2>/dev/null | redact_stream | tail -n 100 || echo "(no matching events)"
     else
       echo "(ausearch unavailable)"
     fi
   } > "${bundle}/05-auditd-and-auth.txt"
 
-  # 06: AgentWall health & tamper-evident audit hash-chain verification
+  # 06: AgentWall health & symlink/size-safe tamper-evident audit verification
   {
     echo "=== AGENTWALL HEALTH ==="
     curl -sf --max-time 2 http://127.0.0.1:8899/health 2>/dev/null || echo "(agentwall health unreachable)"
     echo ""
     echo "=== AUDIT LOG HASH-CHAIN VERIFICATION ==="
-    if [[ -f "$AUDIT_PATH" ]]; then
-      python3 -m agentwall.daemon --verify-audit "$AUDIT_PATH" 2>&1 || true
-      cp "$AUDIT_PATH" "${bundle}/06-audit.jsonl" 2>/dev/null || true
+    if [[ -L "$AUDIT_PATH" ]]; then
+      echo "(REFUSED: audit path is a symlink: ${AUDIT_PATH})"
+    elif [[ -f "$AUDIT_PATH" ]]; then
+      audit_sz="$(stat -c '%s' "$AUDIT_PATH" 2>/dev/null || echo 0)"
+      if (( audit_sz > 52428800 )); then
+        echo "(SKIPPED: audit log exceeds 50 MiB safety cap: ${audit_sz} bytes)"
+      else
+        if command -v timeout >/dev/null 2>&1; then
+          timeout -k 5 10 python3 -m agentwall.daemon --verify-audit "$AUDIT_PATH" 2>&1 || true
+        else
+          python3 -m agentwall.daemon --verify-audit "$AUDIT_PATH" 2>&1 || true
+        fi
+        head -c 52428800 "$AUDIT_PATH" > "${bundle}/06-audit.jsonl" 2>/dev/null || true
+      fi
     else
       echo "(no audit log at ${AUDIT_PATH})"
     fi
@@ -305,16 +341,28 @@ do_rotate_secrets() {
     return 0
   fi
 
-  python3 - "$ENV_FILE" "$phase" "$ROTATE_HMAC" <<'PYEOF'
+  python3 - "$ENV_FILE" "$phase" "$ROTATE_HMAC" "$FORCE" <<'PYEOF'
 import os, secrets, stat, sys
 from pathlib import Path
 
 env_path = Path(sys.argv[1])
 phase = sys.argv[2]
 rotate_hmac = sys.argv[3] == "1"
+force_rotate = sys.argv[4] == "1"
 
-st = env_path.stat()
-lines = env_path.read_text(encoding="utf-8").splitlines()
+rfd = os.open(env_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    st = os.fstat(rfd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"Refusing non-regular env file: {env_path}")
+    with os.fdopen(rfd, "r", encoding="utf-8") as rfh:
+        lines = rfh.read().splitlines()
+except Exception:
+    try:
+        os.close(rfd)
+    except OSError:
+        pass
+    raise
 
 kv: dict[str, str] = {}
 for line in lines:
@@ -325,17 +373,26 @@ for line in lines:
 
 updates: dict[str, str | None] = {}
 if phase == "start":
+    if kv.get("AGENTWALL_INTERNAL_TOKEN_PREVIOUS") and not force_rotate:
+        raise SystemExit(
+            "REFUSED: AGENTWALL_INTERNAL_TOKEN_PREVIOUS is already set (a rotation is in progress). "
+            "Reload your proxies and run --finalize-rotation --apply first, or pass --force to override."
+        )
     old_tok = kv.get("AGENTWALL_INTERNAL_TOKEN", "")
+    old_lure = kv.get("AGENTWALL_LURE_PREFIX", "")
     new_tok = secrets.token_hex(32)
     new_lure = f"/_ops/v2/s-{secrets.token_hex(4)}/"
     updates["AGENTWALL_INTERNAL_TOKEN"] = new_tok
     if old_tok:
         updates["AGENTWALL_INTERNAL_TOKEN_PREVIOUS"] = old_tok
     updates["AGENTWALL_LURE_PREFIX"] = new_lure
+    if old_lure:
+        updates["AGENTWALL_LURE_PREFIX_PREVIOUS"] = old_lure
     if rotate_hmac:
         updates["AGENTWALL_HMAC_SECRET"] = secrets.token_hex(32)
 elif phase == "finalize":
     updates["AGENTWALL_INTERNAL_TOKEN_PREVIOUS"] = None
+    updates["AGENTWALL_LURE_PREFIX_PREVIOUS"] = None
 else:
     raise SystemExit(f"Unknown phase: {phase}")
 
@@ -357,16 +414,18 @@ for k, val in updates.items():
     if k not in written and val is not None:
         out_lines.append(f"{k}={val}")
 
-tmp_path = env_path.with_name(f".{env_path.name}.rot.{os.getpid()}")
-fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+tmp_path = env_path.with_name(f".{env_path.name}.rot.{os.getpid()}.{secrets.token_hex(4)}")
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(tmp_path, flags, 0o600)
 try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(out_lines) + "\n")
+    safe_mode = stat.S_IMODE(st.st_mode) & 0o640
     try:
-        os.chown(tmp_path, st.st_uid, st.st_gid)
+        os.fchown(fd, st.st_uid, st.st_gid)
     except PermissionError:
         pass
-    os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+    os.fchmod(fd, safe_mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out_lines) + "\n")
     os.replace(tmp_path, env_path)
 except Exception:
     try:

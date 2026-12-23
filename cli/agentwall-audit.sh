@@ -115,11 +115,22 @@ record_check() {
 
 is_loopback_or_tailscale_ep() {
   local ep="$1"
-  [[ "$ep" == 127.* ]] && return 0
-  [[ "$ep" == "[::1]:"* || "$ep" == "::1:"* ]] && return 0
-  [[ "$ep" == *"%lo:"* || "$ep" == *"%tailscale"* ]] && return 0
-  [[ "$ep" == "[fd7a:115c:a1e0:"* || "$ep" == "fd7a:115c:a1e0:"* ]] && return 0
-  if [[ "$ep" =~ ^100\.([0-9]+)\. ]]; then
+  local low="${ep,,}"
+  [[ "$low" == 127.* ]] && return 0
+  [[ "$low" == "[::1]:"* || "$low" == "::1:"* || "$low" == "[::1]%"* ]] && return 0
+  [[ "$low" == *"%lo:"* || "$low" == *"%tailscale"* ]] && return 0
+  [[ "$low" == "[fd7a:115c:a1e0:"* || "$low" == "fd7a:115c:a1e0:"* ]] && return 0
+  # Non-routable IPv6 link-local (fe80::/10) and multicast (ff00::/8) sockets (e.g. DHCPv6)
+  [[ "$low" =~ ^\[?fe[89ab][0-9a-f]: ]] && return 0
+  [[ "$low" =~ ^\[?ff[0-9a-f]{2}: ]] && return 0
+  # IPv4 multicast (224.0.0.0/4)
+  if [[ "$low" =~ ^([0-9]+)\. ]]; then
+    local first_oct="${BASH_REMATCH[1]}"
+    if (( first_oct >= 224 && first_oct <= 239 )); then
+      return 0
+    fi
+  fi
+  if [[ "$low" =~ ^100\.([0-9]+)\. ]]; then
     local oct="${BASH_REMATCH[1]}"
     if (( oct >= 64 && oct <= 127 )); then
       return 0
@@ -134,43 +145,47 @@ if [[ "$JSON_MODE" -eq 0 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 1. Open Public TCP Ports (ss -tlnH)
+# 1. Open Public TCP & UDP Ports (ss -tulnH)
 # ---------------------------------------------------------------------------
 if command -v ss >/dev/null 2>&1; then
   unexpected_ports=()
   public_ssh=0
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
-    local_ep="$(awk '{print $4}' <<< "$line")"
+    proto="$(awk '{print $1}' <<< "$line")"
+    local_ep="$(awk '{print $5}' <<< "$line")"
     [[ -z "$local_ep" ]] && continue
     if is_loopback_or_tailscale_ep "$local_ep"; then
       continue
     fi
     port="${local_ep##*:}"
-    if [[ "$port" == "80" || "$port" == "443" ]]; then
+    if [[ "$proto" == tcp* && ( "$port" == "80" || "$port" == "443" ) ]]; then
       continue
     fi
-    if [[ "$port" == "22" ]]; then
+    if [[ "$proto" == udp* && "$port" == "41641" ]]; then
+      continue
+    fi
+    if [[ "$proto" == tcp* && "$port" == "22" ]]; then
       public_ssh=1
       continue
     fi
-    unexpected_ports+=("$local_ep")
-  done < <(ss -tlnH 2>/dev/null || true)
+    unexpected_ports+=("${proto}:${local_ep}")
+  done < <(ss -tulnH 2>/dev/null || true)
 
   if (( ${#unexpected_ports[@]} > 0 )); then
     record_check "public_tcp_ports" "high" \
-      "Unexpected public TCP listeners detected (${#unexpected_ports[@]})" \
+      "Unexpected public TCP/UDP listeners detected (${#unexpected_ports[@]})" \
       "Endpoints: ${unexpected_ports[*]}"
   elif (( public_ssh == 1 )); then
     record_check "public_tcp_ports" "warn" \
-      "SSH (port 22) is exposed publicly; no other unexpected TCP ports" \
+      "SSH (port 22) is exposed publicly; no other unexpected ports" \
       "Bind SSH to Tailscale/WireGuard or restrict via host firewall"
   else
     record_check "public_tcp_ports" "pass" \
-      "No unexpected public TCP ports exposed outside loopback/Tailscale"
+      "No unexpected public TCP/UDP ports exposed outside loopback/Tailscale"
   fi
 else
-  record_check "public_tcp_ports" "skip" "ss command not found; cannot inspect TCP listeners"
+  record_check "public_tcp_ports" "skip" "ss command not found; cannot inspect listeners"
 fi
 
 # ---------------------------------------------------------------------------
@@ -213,20 +228,37 @@ fi
 # ---------------------------------------------------------------------------
 if [[ -r /etc/ssh/sshd_config ]]; then
   ssh_issues=()
+  sshd_eff=""
   if command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     sshd_eff="$(sshd -T 2>/dev/null || true)"
+  fi
+  if [[ -n "$sshd_eff" ]]; then
     grep -qi '^passwordauthentication yes' <<< "$sshd_eff" && ssh_issues+=("PasswordAuthentication=yes")
     grep -qi '^permitrootlogin yes' <<< "$sshd_eff" && ssh_issues+=("PermitRootLogin=yes")
+    if (( ${#ssh_issues[@]} > 0 )); then
+      record_check "ssh_hardening" "high" \
+        "SSH allows weak authentication: ${ssh_issues[*]}" \
+        "Disable PasswordAuthentication and PermitRootLogin; use SSH keys / FIDO2 hardware keys"
+    else
+      record_check "ssh_hardening" "pass" "Effective sshd -T disables password and root password login"
+    fi
   else
+    # Fallback when non-root or sshd -T failed (OpenSSH defaults PasswordAuthentication to yes!)
     grep -Eiq '^[[:space:]]*PasswordAuthentication[[:space:]]+yes' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null && ssh_issues+=("PasswordAuthentication=yes")
     grep -Eiq '^[[:space:]]*PermitRootLogin[[:space:]]+yes' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null && ssh_issues+=("PermitRootLogin=yes")
-  fi
-  if (( ${#ssh_issues[@]} > 0 )); then
-    record_check "ssh_hardening" "high" \
-      "SSH allows weak authentication: ${ssh_issues[*]}" \
-      "Disable PasswordAuthentication and PermitRootLogin; use SSH keys / FIDO2 hardware keys"
-  else
-    record_check "ssh_hardening" "pass" "SSH config does not enable password or root password login"
+    pw_explicit_no=0
+    grep -Eiq '^[[:space:]]*PasswordAuthentication[[:space:]]+no' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null && pw_explicit_no=1
+    if (( ${#ssh_issues[@]} > 0 )); then
+      record_check "ssh_hardening" "high" \
+        "SSH config enables weak authentication: ${ssh_issues[*]}" \
+        "Disable PasswordAuthentication and PermitRootLogin; use SSH keys / FIDO2 hardware keys"
+    elif (( pw_explicit_no == 1 )); then
+      record_check "ssh_hardening" "pass" "SSH config explicitly sets PasswordAuthentication no (run sshd -T as root to verify full effective config)"
+    else
+      record_check "ssh_hardening" "warn" \
+        "Could not verify effective sshd -T and PasswordAuthentication no is not explicitly set" \
+        "Verify sshd -T as root or set PasswordAuthentication no explicitly"
+    fi
   fi
 else
   record_check "ssh_hardening" "skip" "sshd_config not present or unreadable"
@@ -355,51 +387,64 @@ if command -v psql >/dev/null 2>&1; then
   fi
 fi
 
-# 7b. MySQL / MariaDB bind-address check
-for my_cfg in /etc/mysql/mysql.conf.d/mysqld.cnf /etc/mysql/mariadb.conf.d/50-server.cnf /etc/my.cnf; do
-  if [[ -r "$my_cfg" ]]; then
-    db_any_found=1
-    if grep -Eiq '^[[:space:]]*bind-address[[:space:]]*=[[:space:]]*(0\.0\.0\.0|::|\*)' "$my_cfg"; then
-      record_check "mysql_bind" "high" \
-        "MySQL/MariaDB binds publicly in ${my_cfg}" \
-        "Set bind-address = 127.0.0.1 unless isolated on a private network"
-    else
-      record_check "mysql_bind" "pass" "MySQL/MariaDB config (${my_cfg}) does not bind 0.0.0.0"
-    fi
-    break
+# 7b. MySQL / MariaDB bind-address check (scan all active config files)
+my_found=0
+my_public=()
+for my_cfg in /etc/mysql/mysql.conf.d/*.cnf /etc/mysql/mariadb.conf.d/*.cnf /etc/my.cnf; do
+  [[ -r "$my_cfg" ]] || continue
+  my_found=1
+  if grep -Eiq '^[[:space:]]*bind-address[[:space:]]*=[[:space:]]*(0\.0\.0\.0|::|\*)' "$my_cfg"; then
+    my_public+=("$my_cfg")
   fi
 done
+if (( my_found == 1 )); then
+  db_any_found=1
+  if (( ${#my_public[@]} > 0 )); then
+    record_check "mysql_bind" "high" \
+      "MySQL/MariaDB binds publicly in ${my_public[*]}" \
+      "Set bind-address = 127.0.0.1 unless isolated on a private network"
+  else
+    record_check "mysql_bind" "pass" "MySQL/MariaDB configs do not bind 0.0.0.0"
+  fi
+fi
 
-# 7c. Redis / Valkey auth & bind check
-for r_cfg in /etc/redis/redis.conf /etc/valkey/valkey.conf; do
-  if [[ -r "$r_cfg" ]]; then
-    db_any_found=1
-    r_issues=()
-    if grep -Eiq '^[[:space:]]*protected-mode[[:space:]]+no' "$r_cfg"; then
-      r_issues+=("protected-mode=no")
-    fi
-    if ! grep -Eiq '^[[:space:]]*(requirepass|aclfile|user[[:space:]]+default[[:space:]].*>)' "$r_cfg"; then
-      r_issues+=("no requirepass/ACL detected")
-    fi
-    if (( ${#r_issues[@]} > 0 )); then
-      record_check "redis_hardening" "warn" \
-        "Redis/Valkey (${r_cfg}): ${r_issues[*]}" \
-        "Bind strictly to 127.0.0.1, enable protected-mode yes, and configure requirepass/ACL"
-    else
-      record_check "redis_hardening" "pass" "Redis/Valkey (${r_cfg}) enforces authentication and protected mode"
-    fi
-    break
+# 7c. Redis / Valkey auth & bind check (scan all config files)
+r_found=0
+r_issues=()
+r_has_auth=0
+for r_cfg in /etc/redis/redis.conf /etc/redis/redis.conf.d/*.conf /etc/valkey/valkey.conf /etc/valkey/valkey.conf.d/*.conf; do
+  [[ -r "$r_cfg" ]] || continue
+  r_found=1
+  if grep -Eiq '^[[:space:]]*protected-mode[[:space:]]+no' "$r_cfg"; then
+    r_issues+=("protected-mode=no(${r_cfg})")
+  fi
+  if grep -Eiq '^[[:space:]]*(requirepass|aclfile|user[[:space:]]+default[[:space:]].*>)' "$r_cfg"; then
+    r_has_auth=1
   fi
 done
+if (( r_found == 1 )); then
+  db_any_found=1
+  if (( r_has_auth == 0 )); then
+    r_issues+=("no requirepass/ACL detected")
+  fi
+  if (( ${#r_issues[@]} > 0 )); then
+    record_check "redis_hardening" "warn" \
+      "Redis/Valkey: ${r_issues[*]}" \
+      "Bind strictly to 127.0.0.1, enable protected-mode yes, and configure requirepass/ACL"
+  else
+    record_check "redis_hardening" "pass" "Redis/Valkey enforces authentication and protected mode"
+  fi
+fi
 
-# 7d. MongoDB authorization & bindIp check
+# 7d. MongoDB authorization & bindIp check (ignore comments, catch bindIpAll)
 if [[ -r /etc/mongod.conf ]]; then
   db_any_found=1
   m_issues=()
-  if grep -Eiq 'bindIp:.*(0\.0\.0\.0|::)' /etc/mongod.conf; then
-    m_issues+=("bindIp=0.0.0.0")
+  if grep -Eiq '^[[:space:]]*bindIp:[[:space:]]*[^#]*(0\.0\.0\.0|::)' /etc/mongod.conf || \
+     grep -Eiq '^[[:space:]]*bindIpAll:[[:space:]]*true' /etc/mongod.conf; then
+    m_issues+=("public bindIp/bindIpAll")
   fi
-  if ! grep -Eiq 'authorization:[[:space:]]*enabled' /etc/mongod.conf; then
+  if ! grep -Eiq '^[[:space:]]*authorization:[[:space:]]*enabled' /etc/mongod.conf; then
     m_issues+=("authorization not enabled")
   fi
   if (( ${#m_issues[@]} > 0 )); then

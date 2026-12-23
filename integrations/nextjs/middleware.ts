@@ -1,11 +1,18 @@
 /**
  * AgentWall Next.js Edge Middleware (Vercel / Cloudflare Pages / self-hosted Next.js).
  *
- * Zero external dependencies (Web Crypto API only).
- * Copy into your Next.js project as `middleware.ts` and configure:
- *   - AGENTWALL_HMAC_SECRET (32+ random bytes)
+ * Security invariants (Web Crypto API only, zero external dependencies):
+ * - Caches imported CryptoKey per secret & caps candidate HMAC verifications (defeats Edge CPU DoS)
+ * - Strict lurePrefix validation (never allows "/" homepage self-DoS)
+ * - Note: Next.js Edge Middleware is stateless; it blocks honeytoken reuse & serves decoys/puzzles
+ *   immediately. For persistent 7-day cross-request bans on serverless, pair with Cloudflare Worker KV
+ *   or an Upstash/Redis store.
+ *
+ * Environment variables:
+ *   - AGENTWALL_HMAC_SECRET (required, 32+ random bytes)
  *   - AGENTWALL_CANARY_PREFIX (optional, default "ak_live_")
  *   - AGENTWALL_LURE_PREFIX (optional, default "/_ops/v2/")
+ *   - AGENTWALL_TRUSTED_IP_HEADER (optional, e.g. "x-vercel-forwarded-for" or "cf-connecting-ip")
  */
 
 import { NextResponse, type NextRequest } from "next/server";
@@ -30,7 +37,11 @@ const CANARY_PATHS = new Set([
   "/server-status",
 ]);
 
+const DEFAULT_LURE_PREFIX = "/_ops/v2/";
+const MAX_TOKEN_CANDIDATES = 16;
+const MAX_TOKEN_SCAN_BYTES = 4096;
 const encoder = new TextEncoder();
+const _keyCache = new Map<string, CryptoKey>();
 
 function toHex(buf: ArrayBuffer): string {
   return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -45,15 +56,33 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
+async function getCryptoKey(secret: string): Promise<CryptoKey> {
+  let key = _keyCache.get(secret);
+  if (!key) {
+    if (_keyCache.size > 16) _keyCache.clear();
+    key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    _keyCache.set(secret, key);
+  }
+  return key;
+}
+
 async function hmacHex(secret: string, msg: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
+  const key = await getCryptoKey(secret);
   return toHex(await crypto.subtle.sign("HMAC", key, encoder.encode(msg)));
+}
+
+function normalizeLurePrefix(raw: string | undefined): string {
+  const cleaned = `/${String(raw || DEFAULT_LURE_PREFIX).trim().replace(/^\/+|\/+$/g, "")}/`.replace(/\/{2,}/g, "/");
+  if (!/^\/[A-Za-z0-9/_-]{2,64}\/$/.test(cleaned) || cleaned.includes("..")) {
+    return DEFAULT_LURE_PREFIX;
+  }
+  return cleaned;
 }
 
 function normalizePath(raw: string): string {
@@ -90,38 +119,86 @@ function stealthHeaders(contentType = "application/json; charset=utf-8"): Header
   };
 }
 
+function extractClientIp(request: NextRequest): string {
+  const explicitHdr = (process.env.AGENTWALL_TRUSTED_IP_HEADER || "").trim().toLowerCase();
+  if (explicitHdr) {
+    const raw = request.headers.get(explicitHdr);
+    if (raw) {
+      // Take the rightmost proxy-appended IP (safe for X-Forwarded-For and single-value headers alike)
+      const val = raw.split(",").pop()?.trim();
+      if (val) return val;
+    }
+  }
+  // Only trust x-vercel-forwarded-for when actually running on Vercel (prevents spoofing on self-hosted Node/Fly/Railway)
+  if (process.env.VERCEL === "1") {
+    const vercelIp = request.headers.get("x-vercel-forwarded-for")?.split(",").pop()?.trim();
+    if (vercelIp) return vercelIp;
+  }
+  return "anon";
+}
+
+async function scanValuesForHoneytoken(
+  values: string[],
+  rx: RegExp,
+  secret: string,
+  prefix: string
+): Promise<boolean> {
+  const seen = new Set<string>();
+  let checked = 0;
+  for (const val of values) {
+    if (!val) continue;
+    for (const tok of val.slice(0, MAX_TOKEN_SCAN_BYTES).match(rx) || []) {
+      if (seen.has(tok)) continue;
+      seen.add(tok);
+      if (checked >= MAX_TOKEN_CANDIDATES) return false;
+      checked += 1;
+      if (await verifyHoneytoken(secret, tok, prefix)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function middleware(request: NextRequest) {
   const secret = (process.env.AGENTWALL_HMAC_SECRET || "").trim();
   if (!secret) return NextResponse.next();
 
   const prefix = (process.env.AGENTWALL_CANARY_PREFIX || "ak_live_").trim() || "ak_live_";
-  const lureRaw = (process.env.AGENTWALL_LURE_PREFIX || "/_ops/v2/").trim();
-  const lurePrefix = `/${lureRaw.replace(/^\/+|\/+$/g, "")}/`;
+  const lurePrefix = normalizeLurePrefix(process.env.AGENTWALL_LURE_PREFIX);
   const lureBase = lurePrefix.slice(0, -1).toLowerCase();
 
-  const ip =
-    request.headers.get("cf-connecting-ip") ||
-    request.headers.get("x-real-ip") ||
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    "unknown";
-
+  const ip = extractClientIp(request);
   const normPath = normalizePath(request.nextUrl.pathname);
 
-  // 1. Stealth HMAC honeytoken reuse check -> instant 403
+  // 1. Stealth HMAC honeytoken reuse check (auth headers FIRST with dedicated budget) -> instant 403
   const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const rx = new RegExp(`${escaped}[0-9a-f]{32}`, "g");
-  for (const val of [
-    request.url,
-    request.headers.get("authorization") || "",
-    request.headers.get("x-api-key") || "",
-    request.headers.get("x-auth-token") || "",
-    request.headers.get("cookie") || "",
-  ]) {
-    for (const tok of val.match(rx) || []) {
-      if (await verifyHoneytoken(secret, tok, prefix)) {
-        return new NextResponse('{"error":"forbidden"}', { status: 403, headers: stealthHeaders() });
-      }
-    }
+  const rx = new RegExp(`(?<![A-Za-z0-9_])${escaped}[0-9a-f]{32}(?![0-9a-fA-F])`, "g");
+  const authHit = await scanValuesForHoneytoken(
+    [
+      request.headers.get("authorization") || "",
+      request.headers.get("proxy-authorization") || "",
+      request.headers.get("x-api-key") || "",
+      request.headers.get("x-auth-token") || "",
+    ],
+    rx,
+    secret,
+    prefix
+  );
+  const urlHit =
+    authHit ||
+    (await scanValuesForHoneytoken(
+      [
+        request.url,
+        request.headers.get("cookie") || "",
+        request.headers.get("referer") || "",
+      ],
+      rx,
+      secret,
+      prefix
+    ));
+  if (urlHit) {
+    return new NextResponse('{"error":"forbidden"}', { status: 403, headers: stealthHeaders() });
   }
 
   // 2. Synthetic lure follow -> unsolvable passive LLM sink

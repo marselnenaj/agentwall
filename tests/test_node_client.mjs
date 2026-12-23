@@ -7,6 +7,7 @@ import {
   AgentWallClient,
   detectVerifiedHoneytoken,
   isCanaryPath,
+  isProtectedIp,
   normalizeIp,
   sanitizeTelemetryPath,
   validateAgentWallBaseUrl,
@@ -31,6 +32,7 @@ describe("AgentWall Node client (stealth HMAC)", () => {
     for (const bad of [
       "http://169.254.169.254/latest/meta-data",
       "https://evil.example.com",
+      "http://127.evil.com:8899",
       "http://10.0.0.5:8899",
       "http://100.64.1.2:8899", // leak-guard:allow
       "file:///etc/passwd",
@@ -89,7 +91,7 @@ describe("AgentWall Node client (stealth HMAC)", () => {
           res.end('{"error":"unauthorized"}');
           return;
         }
-        if (req.method === "GET" && req.url === "/internal/bans") {
+        if (req.method === "GET" && (req.url === "/internal/bans" || req.url === "/internal/bans?format=compact")) {
           const futureSec = Math.floor(Date.now() / 1000) + 3600;
           const pastSec = Math.floor(Date.now() / 1000) - 10;
           res.setHeader("Content-Type", "application/json");
@@ -110,7 +112,11 @@ describe("AgentWall Node client (stealth HMAC)", () => {
           });
           req.on("end", () => {
             const parsed = JSON.parse(body);
-            receivedTelemetry.push(parsed);
+            if (Array.isArray(parsed.events)) {
+              receivedTelemetry.push(...parsed.events);
+            } else {
+              receivedTelemetry.push(parsed);
+            }
             res.setHeader("Content-Type", "application/json");
             res.end(
               JSON.stringify({
@@ -182,8 +188,96 @@ describe("AgentWall Node client (stealth HMAC)", () => {
       assert.equal(res2.statusCode, 403);
       assert.equal(client.isBanned("203.0.113.88"), true);
 
+      // 3. Reverse-proxy self-DoS immunity: honeytoken from 127.0.0.1 MUST NEVER ban 127.0.0.1!
+      const res3 = { statusCode: 200, setHeader() {}, on() {}, end() {} };
+      mw(
+        {
+          clientIp: "127.0.0.1",
+          method: "GET",
+          url: "/api/orders",
+          headers: { authorization: `Bearer ${verifiedTok}` },
+        },
+        res3,
+        () => assert.fail("next() must not be called")
+      );
+      assert.equal(res3.statusCode, 403);
+      assert.equal(client.isBanned("127.0.0.1"), false);
+
+      // 4. Cross-site GET with URL honeytoken returns 403 WITHOUT banning victim IP (anti-CSRF weaponization)
+      const res4 = { statusCode: 200, setHeader() {}, on() {}, end() {} };
+      mw(
+        {
+          clientIp: "203.0.113.91",
+          method: "GET",
+          url: `/pixel?k=${verifiedTok}`,
+          headers: { "sec-fetch-site": "cross-site", "sec-fetch-dest": "image" },
+        },
+        res4,
+        () => assert.fail("next() must not be called")
+      );
+      assert.equal(res4.statusCode, 403);
+      assert.equal(client.isBanned("203.0.113.91"), false);
+
+      // 5. Query-string dummy token flood (20 dummy tokens) CANNOT blind Authorization honeytoken
+      const dummyQs = Array.from({ length: 20 }, (_, i) => `d${i}=ak_live_${String(i).padStart(32, "0")}`).join("&");
+      const res5 = { statusCode: 200, setHeader() {}, on() {}, end() {} };
+      mw(
+        {
+          clientIp: "2001:0DB8:0000::92",
+          method: "GET",
+          url: `/api/data?${dummyQs}`,
+          headers: { authorization: `Bearer ${verifiedTok}` },
+        },
+        res5,
+        () => assert.fail("next() must not be called")
+      );
+      assert.equal(res5.statusCode, 403);
+      assert.equal(client.isBanned("2001:db8::92"), true);
+
+      // 6. Round 3 M-2: Hex & expanded IPv4-mapped IPv6 normalize cleanly & stay protected!
+      assert.equal(normalizeIp("::ffff:7f00:1"), "127.0.0.1");
+      assert.equal(normalizeIp("0:0:0:0:0:ffff:127.0.0.1"), "127.0.0.1");
+      assert.equal(normalizeIp("0:0:0:0:0:ffff:10.0.0.1"), "10.0.0.1");
+      assert.equal(isProtectedIp("::ffff:7f00:1"), true);
+      assert.equal(isProtectedIp("0:0:0:0:0:ffff:127.0.0.1"), true);
+      assert.equal(isProtectedIp("0:0:0:0:0:ffff:10.0.0.1"), true);
+      assert.equal(normalizeIp("0:0:0:0:0:ffff:203.0.113.5"), "203.0.113.5");
+
+      // 7. Round 4 M-1: 4xx finish hook forwards sec-fetch-site/dest (zero PII) so cross-site <img> cannot ban
+      let finishCb = null;
+      const res6 = {
+        statusCode: 404,
+        setHeader() {},
+        on(ev, cb) {
+          if (ev === "finish") finishCb = cb;
+        },
+        end() {},
+      };
+      mw(
+        {
+          clientIp: "203.0.113.95",
+          method: "GET",
+          url: "/%2e%2e/etc/passwd",
+          headers: {
+            "sec-fetch-site": "cross-site",
+            "sec-fetch-dest": "image",
+            cookie: "session=must-not-leak",
+          },
+        },
+        res6,
+        () => {}
+      );
+      if (finishCb) finishCb();
+      await client.flushTelemetry();
+      const ev6 = receivedTelemetry.find((t) => t.ip === "203.0.113.95");
+      assert.ok(ev6);
+      assert.equal(ev6.sec_fetch_site, "cross-site");
+      assert.equal(ev6.sec_fetch_dest, "image");
+      assert.equal(JSON.stringify(ev6).includes("must-not-leak"), false);
+
       await new Promise((r) => setTimeout(r, 50));
-      const last = receivedTelemetry.at(-1);
+      const last = receivedTelemetry.find((t) => t.ip === "203.0.113.88");
+      assert.ok(last);
       assert.equal(last.ip, "203.0.113.88");
       assert.equal(last.path, "/api/orders");
       assert.equal(last.canary_token, verifiedTok);
