@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import collections
+import ctypes
 import dataclasses
 import hashlib
 import hmac
@@ -395,6 +396,56 @@ class AgentWallConfig:
         self.client_ip_header = hdr
 
 
+def _hkdf_sha256(ikm: bytes, info: bytes, length: int = 32, salt: bytes = b"") -> bytes:
+    """RFC 5869 HKDF-SHA256 for strict cryptographic domain separation (zero dependencies)."""
+    prk = hmac.new(salt if salt else b"\x00" * 32, ikm, hashlib.sha256).digest()
+    out = bytearray()
+    t = b""
+    counter = 1
+    while len(out) < length:
+        t = hmac.new(prk, t + info + bytes((counter,)), hashlib.sha256).digest()
+        out.extend(t)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _ct_secret_equal(presented: bytes, expected: bytes, blinding_key: bytes) -> bool:
+    """Length-hiding constant-time secret comparison via per-process HMAC-SHA256 blinding.
+
+    Prevents CPython's hmac.compare_digest() from leaking the secret byte length on
+    mismatch and eliminates short-circuit timing differences.
+    """
+    d_pres = hmac.new(blinding_key, presented, hashlib.sha256).digest()
+    d_exp = hmac.new(blinding_key, expected, hashlib.sha256).digest()
+    return hmac.compare_digest(d_pres, d_exp)
+
+
+def harden_process_crypto() -> dict[str, bool]:
+    """Apply Linux kernel-level process hardening for secret-bearing daemons:
+    - PR_SET_DUMPABLE=0 (blocks ptrace attachment and core dumps)
+    - PR_SET_SPECULATION_CTRL(PR_SPEC_STORE_BYPASS, PR_SPEC_FORCE_DISABLE) (SSBD)
+    - PR_SET_SPECULATION_CTRL(PR_SPEC_INDIRECT_BRANCH, PR_SPEC_FORCE_DISABLE) (Spectre v2)
+    Gracefully returns False per flag on non-Linux or unsupported kernels.
+    """
+    status = {"non_dumpable": False, "ssbd": False, "indirect_branch": False}
+    if sys.platform != "linux":
+        return status
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        # PR_SET_DUMPABLE = 4
+        if libc.prctl(4, 0, 0, 0, 0) == 0:
+            status["non_dumpable"] = True
+        # PR_SET_SPECULATION_CTRL = 53; PR_SPEC_STORE_BYPASS = 0; PR_SPEC_FORCE_DISABLE = 8
+        if libc.prctl(53, 0, 8, 0, 0) == 0 or libc.prctl(53, 0, 4, 0, 0) == 0:
+            status["ssbd"] = True
+        # PR_SPEC_INDIRECT_BRANCH = 1; PR_SPEC_FORCE_DISABLE = 8 (fallback PR_SPEC_DISABLE = 4)
+        if libc.prctl(53, 1, 8, 0, 0) == 0 or libc.prctl(53, 1, 4, 0, 0) == 0:
+            status["indirect_branch"] = True
+    except OSError:
+        pass
+    return status
+
+
 def _load_or_create_hmac_secret(db_path: str, env_secret: str | None) -> bytes:
     if env_secret and env_secret.strip():
         return env_secret.strip().encode("utf-8")
@@ -601,6 +652,13 @@ class AgentWallEngine:
         self.hmac_secret = config.hmac_secret or _load_or_create_hmac_secret(
             config.db_path, os.environ.get("AGENTWALL_HMAC_SECRET")
         )
+        # RFC 5869 HKDF-SHA256 domain-separated 256-bit subkeys for all internal server domains
+        # (wire honeytoken tag keeps the cross-SDK v2 HMAC-SHA256 spec for Python/Node/Go/CF Worker verifiers)
+        self._k_canary_salt = _hkdf_sha256(self.hmac_secret, b"agentwall:v3:canary-salt")
+        self._k_token_db = _hkdf_sha256(self.hmac_secret, b"agentwall:v3:token-db")
+        self._k_jitter = _hkdf_sha256(self.hmac_secret, b"agentwall:v3:threshold-jitter")
+        self._k_blinding = secrets.token_bytes(32)
+        self._dummy_secret = secrets.token_bytes(32)
         self.alerts = alerts or AlertDispatcher()
         self.audit_log = (
             HashChainedAuditLog(config.audit_log_path, max_bytes=config.audit_max_bytes)
@@ -755,13 +813,15 @@ class AgentWallEngine:
 
     def verify_internal_token(self, presented: str | None) -> bool:
         expected = self.config.internal_token
-        if not expected or not presented:
-            return False
-        pres_b = presented.encode("utf-8")
-        primary_ok = hmac.compare_digest(pres_b, expected.encode("utf-8"))
+        pres_b = (presented or "").encode("utf-8")
+        exp_b = expected.encode("utf-8") if expected else self._dummy_secret
         prev = self.config.internal_token_previous
-        prev_ok = bool(prev) and hmac.compare_digest(pres_b, prev.encode("utf-8"))
-        return primary_ok or prev_ok
+        prev_b = prev.encode("utf-8") if prev else self._dummy_secret
+        # Always evaluate both blinded comparisons without short-circuiting so neither secret length
+        # nor rotation grace-window state is observable via response timing.
+        primary_ok = _ct_secret_equal(pres_b, exp_b, self._k_blinding) & bool(expected and presented)
+        prev_ok = _ct_secret_equal(pres_b, prev_b, self._k_blinding) & bool(prev and presented)
+        return bool(primary_ok | prev_ok)
 
     # -- Stealth Self-Verifying Cryptographic Honeytokens -------------------
 
@@ -778,8 +838,8 @@ class AgentWallEngine:
             raise ValueError(f"Unsupported canary prefix: {chosen!r}")
         canon = normalize_ip(ip) or "unknown"
         salt = hmac.new(
-            self.hmac_secret,
-            f"v2:salt:{chosen}:{canon}".encode("utf-8"),
+            self._k_canary_salt,
+            f"v3:salt:{chosen}:{canon}".encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()[:TOKEN_SALT_HEX_LEN]
         tag = self._compute_token_tag(chosen, salt)
@@ -788,6 +848,7 @@ class AgentWallEngine:
     def verify_canary_token(self, candidate: str) -> bool:
         if not candidate:
             return False
+        matched = False
         for prefix in self.canary_prefixes:
             if not candidate.startswith(prefix):
                 continue
@@ -801,9 +862,8 @@ class AgentWallEngine:
             salt = body[:TOKEN_SALT_HEX_LEN]
             tag = body[TOKEN_SALT_HEX_LEN:]
             expected = self._compute_token_tag(prefix, salt)
-            if hmac.compare_digest(tag, expected):
-                return True
-        return False
+            matched = bool(matched | hmac.compare_digest(tag, expected))
+        return matched
 
     def find_verified_canary_tokens(self, *values: str | None) -> list[str]:
         """Scan bounded untrusted strings (capped at MAX_TOKEN_CANDIDATES distinct checks)."""
@@ -826,7 +886,7 @@ class AgentWallEngine:
         return found
 
     def _token_hash(self, token: str) -> str:
-        return hmac.new(self.hmac_secret, token.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.new(self._k_token_db, token.encode("utf-8"), hashlib.sha256).hexdigest()
 
     def record_canary_issuance(
         self, ip: str, path: str, tokens: list[str], now: float | None = None
@@ -1217,7 +1277,7 @@ class AgentWallEngine:
             return base
         hour_bucket = int(now // 3600)
         digest = hmac.new(
-            self.hmac_secret,
+            self._k_jitter,
             f"jitter:{rule_name}:{ip}:{hour_bucket}".encode("utf-8"),
             hashlib.sha256,
         ).digest()
@@ -2195,6 +2255,14 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    hardening = harden_process_crypto()
+    LOG.info(
+        "Process crypto hardening: non_dumpable=%s ssbd=%s indirect_branch=%s",
+        hardening["non_dumpable"],
+        hardening["ssbd"],
+        hardening["indirect_branch"],
     )
 
     internal_token = os.environ.get("AGENTWALL_INTERNAL_TOKEN", "").strip()

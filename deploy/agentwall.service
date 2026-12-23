@@ -41,6 +41,7 @@ ProtectProc=invisible
 ProcSubset=pid
 
 # Privilege & Syscall Hardening (targets <= 1.5 OK on systemd-analyze security)
+LimitCORE=0
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

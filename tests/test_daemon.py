@@ -932,6 +932,30 @@ class TestLiveLoopbackServer(unittest.IsolatedAsyncioTestCase):
         for prot in ("169.254.169.254", "0.0.0.0", "::"):
             self.assertTrue(is_protected_ip(prot))
 
+    def test_hkdf_domain_separation_blinded_ct_compare_and_process_hardening(self):
+        from agentwall.daemon import _ct_secret_equal, _hkdf_sha256, harden_process_crypto
+
+        master = b"test-master-secret-32-bytes-0000"
+        k1 = _hkdf_sha256(master, b"agentwall:v3:canary-salt")
+        k2 = _hkdf_sha256(master, b"agentwall:v3:token-db")
+        k3 = _hkdf_sha256(master, b"agentwall:v3:threshold-jitter")
+        self.assertEqual(len(k1), 32)
+        self.assertEqual(len({k1, k2, k3, master}), 4)
+
+        blind = b"blinding-key-32-bytes-0123456789"
+        self.assertTrue(_ct_secret_equal(b"secret-token-abc", b"secret-token-abc", blind))
+        self.assertFalse(_ct_secret_equal(b"secret-token-abc", b"secret-token-abd", blind))
+        self.assertFalse(_ct_secret_equal(b"short", b"much-longer-secret-token", blind))
+        self.assertFalse(_ct_secret_equal(b"", b"nonempty", blind))
+
+        res = harden_process_crypto()
+        self.assertIn("non_dumpable", res)
+        self.assertIn("ssbd", res)
+        self.assertIn("indirect_branch", res)
+        import os as _os, sys as _sys
+        if _os.name == "posix" and _sys.platform == "linux":
+            self.assertTrue(res["non_dumpable"])
+
 
 if __name__ == "__main__":
     unittest.main()
