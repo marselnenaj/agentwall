@@ -157,5 +157,48 @@ func TestMiddlewareSyncAndEnforcement(t *testing.T) {
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", rec404.Code)
 	}
+
+	// 6. Per-header budget, boundary matching, and cross-site simple POST protection
+	validTok := mintGoTestToken(secret, "ak_live_", "11223344")
+	var dummyBuf []byte
+	for i := 0; i < 20; i++ {
+		if i > 0 {
+			dummyBuf = append(dummyBuf, ' ')
+		}
+		dummyBuf = append(dummyBuf, []byte("ak_live_000000000000000000000000000000"+string(rune('0'+i/10))+string(rune('0'+i%10)))...)
+	}
+	reqPad := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	reqPad.RemoteAddr = "203.0.113.16:54321"
+	reqPad.Header.Set("Proxy-Authorization", string(dummyBuf))
+	reqPad.Header.Set("X-API-Key", validTok)
+	recPad := httptest.NewRecorder()
+	handler.ServeHTTP(recPad, reqPad)
+	if recPad.Code != http.StatusForbidden || !c.IsBanned("203.0.113.16") {
+		t.Fatalf("expected X-API-Key honeytoken to block & ban despite Proxy-Authorization dummies")
+	}
+
+	// Embedded substring inside a longer identifier must NOT match boundary check
+	reqBound := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	reqBound.RemoteAddr = "203.0.113.17:54321"
+	reqBound.Header.Set("Authorization", "Bearer prefix_"+validTok+"ff")
+	recBound := httptest.NewRecorder()
+	handler.ServeHTTP(recBound, reqBound)
+	if recBound.Code != http.StatusOK {
+		t.Fatalf("expected embedded substring token not to trigger boundary match, got %d", recBound.Code)
+	}
+
+	// Cross-site simple POST with URL token blocks 403 WITHOUT banning victim
+	reqPostCs := httptest.NewRequest(http.MethodPost, "/beacon?k="+validTok, nil)
+	reqPostCs.RemoteAddr = "203.0.113.18:54321"
+	reqPostCs.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqPostCs.Header.Set("Sec-Fetch-Mode", "no-cors")
+	reqPostCs.Header.Set("Sec-Fetch-Dest", "empty")
+	reqPostCs.Header.Set("Content-Type", "text/plain")
+	recPostCs := httptest.NewRecorder()
+	handler.ServeHTTP(recPostCs, reqPostCs)
+	if recPostCs.Code != http.StatusForbidden || c.IsBanned("203.0.113.18") {
+		t.Fatalf("cross-site simple POST must return 403 without banning victim")
+	}
+
 	c.Close()
 }

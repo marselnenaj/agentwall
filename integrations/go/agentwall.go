@@ -16,6 +16,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,13 +32,26 @@ import (
 )
 
 const (
-	tokenSaltHexLen      = 8
-	tokenTagHexLen       = 24
-	tokenBodyHexLen      = tokenSaltHexLen + tokenTagHexLen
-	maxTokenCandidates   = 16
-	maxTokenScanBytes    = 4096
-	maxTelemetryQueue    = 512
-	maxBansResponseBytes = 16 << 20
+	tokenSaltHexLen         = 8
+	tokenTagHexLen          = 24
+	tokenBodyHexLen         = tokenSaltHexLen + tokenTagHexLen
+	perValueTokenCandidates = 8
+	maxTokenCandidatesTotal = 64
+	maxTokenScanBytes       = 4096
+	maxTelemetryQueue       = 512
+	maxLocalBans            = 50000
+	maxBansResponseBytes    = 16 << 20
+)
+
+var (
+	offensiveUAMarkers = []string{
+		"artex-enrich/", "norma/", "cyberstrike", "sqlmap", "nuclei",
+		"nikto", "ffuf", "gobuster", "feroxbuster", "wpscan",
+	}
+	nonBrowserUATokens = append(append([]string{}, offensiveUAMarkers...),
+		"curl/", "wget/", "python-requests", "python-urllib", "python/",
+		"go-http-client", "httpx", "aiohttp", "okhttp", "axios/", "undici", "node-fetch",
+	)
 )
 
 var (
@@ -54,9 +68,13 @@ type telemetryEvent struct {
 	CanaryToken          string `json:"canary_token,omitempty"`
 	CanaryTokenViaHeader bool   `json:"canary_token_via_header,omitempty"`
 	SecFetchSite         string `json:"sec_fetch_site,omitempty"`
+	SecFetchMode         string `json:"sec_fetch_mode,omitempty"`
 	SecFetchDest         string `json:"sec_fetch_dest,omitempty"`
+	ContentType          string `json:"content_type,omitempty"`
 	UserAgent            string `json:"user_agent,omitempty"`
 	Host                 string `json:"host,omitempty"`
+	XApiVersion          string `json:"x_api_version,omitempty"`
+	Origin               string `json:"origin,omitempty"`
 }
 
 func truncateHeader(raw string, maxLen int) string {
@@ -430,27 +448,71 @@ func (c *Client) enqueueTelemetry(ev telemetryEvent) {
 	}
 }
 
+func isTokenLeftBoundary(b byte) bool {
+	return !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_')
+}
+
+func isTokenRightBoundary(b byte) bool {
+	return !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F'))
+}
+
+func expandScanValues(raw string) []string {
+	if len(raw) > maxTokenScanBytes {
+		raw = raw[:maxTokenScanBytes]
+	}
+	out := []string{raw}
+	if strings.ContainsRune(raw, '%') {
+		if dec, err := url.QueryUnescape(raw); err == nil && dec != raw {
+			out = append(out, dec)
+		}
+	}
+	trimmed := strings.TrimLeft(raw, " \t")
+	if len(trimmed) > 6 && strings.EqualFold(trimmed[:6], "basic ") {
+		b64 := strings.TrimSpace(trimmed[6:])
+		if len(b64) > 256 {
+			b64 = b64[:256]
+		}
+		if dec, err := base64.StdEncoding.DecodeString(b64); err == nil && len(dec) > 0 {
+			out = append(out, string(dec))
+		}
+	}
+	return out
+}
+
 func (c *Client) scanTokenValues(values []string) string {
-	seen := make(map[string]struct{}, maxTokenCandidates)
-	checked := 0
+	seen := make(map[string]struct{}, maxTokenCandidatesTotal)
+	totalChecked := 0
 	for _, val := range values {
 		if val == "" {
 			continue
 		}
-		if len(val) > maxTokenScanBytes {
-			val = val[:maxTokenScanBytes]
-		}
-		for _, tok := range c.tokenRe.FindAllString(val, -1) {
-			if _, ok := seen[tok]; ok {
-				continue
+		perValChecked := 0
+		for _, text := range expandScanValues(val) {
+			for _, loc := range c.tokenRe.FindAllStringIndex(text, -1) {
+				start, end := loc[0], loc[1]
+				// Enforce identical left/right word & hex boundaries as Python/JS lookarounds
+				if start > 0 && !isTokenLeftBoundary(text[start-1]) {
+					continue
+				}
+				if end < len(text) && !isTokenRightBoundary(text[end]) {
+					continue
+				}
+				tok := text[start:end]
+				if _, ok := seen[tok]; ok {
+					continue
+				}
+				seen[tok] = struct{}{}
+				if perValChecked >= perValueTokenCandidates || totalChecked >= maxTokenCandidatesTotal {
+					break
+				}
+				perValChecked++
+				totalChecked++
+				if c.VerifyHoneytoken(tok) {
+					return tok
+				}
 			}
-			seen[tok] = struct{}{}
-			if checked >= maxTokenCandidates {
-				return ""
-			}
-			checked++
-			if c.VerifyHoneytoken(tok) {
-				return tok
+			if perValChecked >= perValueTokenCandidates || totalChecked >= maxTokenCandidatesTotal {
+				break
 			}
 		}
 	}
@@ -461,10 +523,14 @@ func (c *Client) detectVerifiedHoneytokenWithSource(r *http.Request) (string, bo
 	if len(c.hmacSecret) == 0 || c.tokenRe == nil {
 		return "", false
 	}
-	// Scan unforgeable auth headers FIRST with dedicated budget
-	authVals := make([]string, 0, 4)
+	// Scan unforgeable auth headers FIRST with per-header value caps & per-value budgets
+	authVals := make([]string, 0, 8)
 	for _, hName := range []string{"Authorization", "Proxy-Authorization", "X-API-Key", "X-Auth-Token"} {
-		authVals = append(authVals, r.Header.Values(hName)...)
+		vals := r.Header.Values(hName)
+		if len(vals) > 4 {
+			vals = vals[:4]
+		}
+		authVals = append(authVals, vals...)
 	}
 	if tok := c.scanTokenValues(authVals); tok != "" {
 		return tok, true
@@ -472,12 +538,87 @@ func (c *Client) detectVerifiedHoneytokenWithSource(r *http.Request) (string, bo
 
 	urlVals := []string{r.URL.RequestURI()}
 	for _, hName := range []string{"Cookie", "Referer"} {
-		urlVals = append(urlVals, r.Header.Values(hName)...)
+		vals := r.Header.Values(hName)
+		if len(vals) > 4 {
+			vals = vals[:4]
+		}
+		urlVals = append(urlVals, vals...)
 	}
 	if tok := c.scanTokenValues(urlVals); tok != "" {
 		return tok, false
 	}
 	return "", false
+}
+
+func isBrowserCrossSite(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+		return false
+	}
+	secSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if secSite != "cross-site" {
+		return false
+	}
+	uaLow := strings.ToLower(r.Header.Get("User-Agent"))
+	for _, tok := range nonBrowserUATokens {
+		if strings.Contains(uaLow, tok) {
+			return false
+		}
+	}
+	secDest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
+	secMode := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")))
+	if secDest == "" && secMode == "" {
+		return false
+	}
+	if r.Method == http.MethodPost {
+		switch secDest {
+		case "", "empty", "document", "iframe", "frame":
+		default:
+			return false
+		}
+		ct := strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
+		switch ct {
+		case "", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func hasOffensiveUA(ua string) bool {
+	low := strings.ToLower(ua)
+	for _, m := range offensiveUAMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) setLocalBan(ip string, exp time.Time) {
+	if ip == "" || IsProtectedIP(ip) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.bans[ip]; !exists && len(c.bans) >= maxLocalBans {
+		now := time.Now()
+		for k, v := range c.bans {
+			if now.After(v) {
+				delete(c.bans, k)
+			}
+			if len(c.bans) < maxLocalBans {
+				break
+			}
+		}
+		if len(c.bans) >= maxLocalBans {
+			for k := range c.bans {
+				delete(c.bans, k)
+				break
+			}
+		}
+	}
+	c.bans[ip] = exp
 }
 
 type statusRecorder struct {
@@ -529,12 +670,12 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 
 		if tok, viaAuthHeader := c.detectVerifiedHoneytokenWithSource(r); tok != "" {
 			secSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+			secMode := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")))
 			secDest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
-			crossSiteGetHead := (r.Method == http.MethodGet || r.Method == http.MethodHead) && secSite == "cross-site"
-			if (!crossSiteGetHead || viaAuthHeader) && ip != "" && !IsProtectedIP(ip) {
-				c.mu.Lock()
-				c.bans[ip] = time.Now().Add(7 * 24 * time.Hour)
-				c.mu.Unlock()
+			ct := strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
+			crossSite := isBrowserCrossSite(r)
+			if (!crossSite || viaAuthHeader) && ip != "" && !IsProtectedIP(ip) {
+				c.setLocalBan(ip, time.Now().Add(7*24*time.Hour))
 				reqHost := r.Header.Get("X-Forwarded-Host")
 				if reqHost == "" {
 					reqHost = r.Host
@@ -547,7 +688,9 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 					CanaryToken:          tok,
 					CanaryTokenViaHeader: viaAuthHeader,
 					SecFetchSite:         secSite,
+					SecFetchMode:         secMode,
 					SecFetchDest:         secDest,
+					ContentType:          truncateHeader(ct, 64),
 					UserAgent:            truncateHeader(r.Header.Get("User-Agent"), 160),
 					Host:                 truncateHeader(reqHost, 128),
 				})
@@ -560,20 +703,26 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		if rec.status >= 400 && rec.status < 500 && ip != "" && !IsProtectedIP(ip) {
+		ua := r.Header.Get("User-Agent")
+		if ((rec.status >= 400 && rec.status < 500) || hasOffensiveUA(ua)) && ip != "" && !IsProtectedIP(ip) {
 			reqHost := r.Header.Get("X-Forwarded-Host")
 			if reqHost == "" {
 				reqHost = r.Host
 			}
+			ct := strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
 			c.enqueueTelemetry(telemetryEvent{
 				IP:           ip,
 				Method:       r.Method,
 				Path:         r.URL.Path,
 				Status:       rec.status,
 				SecFetchSite: strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))),
+				SecFetchMode: strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode"))),
 				SecFetchDest: strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))),
-				UserAgent:    truncateHeader(r.Header.Get("User-Agent"), 160),
+				ContentType:  truncateHeader(ct, 64),
+				UserAgent:    truncateHeader(ua, 160),
 				Host:         truncateHeader(reqHost, 128),
+				XApiVersion:  truncateHeader(r.Header.Get("X-Api-Version"), 128),
+				Origin:       truncateHeader(r.Header.Get("Origin"), 160),
 			})
 		}
 	})

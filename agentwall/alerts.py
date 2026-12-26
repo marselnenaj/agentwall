@@ -494,7 +494,12 @@ class AlertDispatcher:
             results["webhook"] = self._send_webhook(payload)
 
         if push_cloudflare and self.cf_api_token and self.cf_account_id and self.cf_list_id:
-            results["cloudflare"] = self._push_cloudflare_ip(ip=ip, rule=rule)
+            exp_val = details.get("expires_at") if isinstance(details, dict) else None
+            results["cloudflare"] = self._push_cloudflare_ip(
+                ip=ip,
+                rule=rule,
+                expires_at=float(exp_val) if isinstance(exp_val, (int, float)) else None,
+            )
 
         return {"sent": True, "key": dedupe_key, "channels": results}
 
@@ -576,7 +581,9 @@ class AlertDispatcher:
             LOG.warning("webhook delivery failed: %s", exc)
             return f"error:{type(exc).__name__}"
 
-    def _push_cloudflare_ip(self, *, ip: str, rule: str) -> str:
+    def _push_cloudflare_ip(
+        self, *, ip: str, rule: str, expires_at: float | None = None
+    ) -> str:
         if is_forbidden_outbound_ip(ip):
             return "skipped:non_public_ip"
         account_id = self.cf_account_id or ""
@@ -589,7 +596,8 @@ class AlertDispatcher:
             f"/rules/lists/{list_id}/items"
         )
         cf_ip = _format_cloudflare_ip(ip)
-        body = [{"ip": cf_ip, "comment": f"agentwall:{rule}"[:500]}]
+        exp_suffix = f":exp={int(expires_at)}" if expires_at and expires_at > 0 else ""
+        body = [{"ip": cf_ip, "comment": f"agentwall:{rule}{exp_suffix}"[:500]}]
         try:
             status, _ = _http_request(
                 url,
@@ -608,3 +616,66 @@ class AlertDispatcher:
         except Exception as exc:
             LOG.warning("Cloudflare IP list push failed: %s", exc)
             return f"error:{type(exc).__name__}"
+
+    def prune_expired_cloudflare_ips(self, now: float | None = None) -> dict[str, Any]:
+        """Remove expired AgentWall-tagged entries (`agentwall:<rule>:exp=<unix_ts>`) from
+        the configured Cloudflare Rules List so temporary bans never become permanent blocks."""
+        if not (self.cf_api_token and self.cf_account_id and self.cf_list_id):
+            return {"ok": True, "removed": 0, "skipped": True}
+        account_id = self.cf_account_id
+        list_id = self.cf_list_id
+        if not account_id.isalnum() or not list_id.isalnum():
+            return {"ok": False, "removed": 0, "error": "invalid_cf_id"}
+
+        ts = time.time() if now is None else now
+        base_url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+            f"/rules/lists/{list_id}/items"
+        )
+        headers = {
+            "Authorization": f"Bearer {self.cf_api_token}",
+            "Content-Type": "application/json",
+        }
+        expired_ids: list[dict[str, str]] = []
+        cursor: str | None = None
+        try:
+            for _ in range(10):
+                url = f"{base_url}?cursor={urllib.parse.quote(cursor)}" if cursor else base_url
+                status, raw = _http_request(url, method="GET", headers=headers, timeout=self.timeout_sec)
+                if not (200 <= status < 300):
+                    return {"ok": False, "removed": 0, "error": f"http_{status}"}
+                doc = json.loads(raw.decode("utf-8") or "{}")
+                for item in doc.get("result", []) if isinstance(doc, dict) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    item_id = str(item.get("id", "")).strip()
+                    comment = str(item.get("comment", ""))
+                    if not item_id or not comment.startswith("agentwall:") or ":exp=" not in comment:
+                        continue
+                    exp_part = comment.rsplit(":exp=", 1)[1].split(":", 1)[0].strip()
+                    if exp_part.isdigit() and int(exp_part) <= int(ts):
+                        expired_ids.append({"id": item_id})
+                cursor = (
+                    doc.get("result_info", {}).get("cursors", {}).get("after")
+                    if isinstance(doc, dict)
+                    else None
+                )
+                if not cursor:
+                    break
+
+            removed = 0
+            for idx in range(0, len(expired_ids), 100):
+                batch = expired_ids[idx : idx + 100]
+                st_del, _ = _http_request(
+                    base_url,
+                    method="DELETE",
+                    data=json.dumps({"items": batch}).encode("utf-8"),
+                    headers=headers,
+                    timeout=self.timeout_sec,
+                )
+                if 200 <= st_del < 300:
+                    removed += len(batch)
+            return {"ok": True, "removed": removed}
+        except Exception as exc:
+            LOG.warning("Cloudflare IP list expiry prune failed: %s", exc)
+            return {"ok": False, "removed": 0, "error": type(exc).__name__}

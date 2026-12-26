@@ -531,25 +531,159 @@ def _scenario_fp_cross_site_csrf_weaponization_never_bans() -> ScenarioResult:
     try:
         victim = "198.51.100.80"
         tok = eng.mint_canary_token("198.51.100.81")
-        hdrs = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "image", "User-Agent": "artex-enrich/1.0"}
-        r1 = eng.evaluate_request(ip=victim, method="GET", path=f"/?k={tok}", headers=hdrs)
-        r2 = eng.evaluate_request(ip=victim, method="GET", path="/_ops/v2/s-lab01/export", headers=hdrs)
-        r3 = eng.evaluate_request(ip=victim, method="GET", path="/q?a=union+select+1", headers=hdrs)
+        browser_get = {
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Dest": "image",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
+        }
+        browser_post = {
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "no-cors",
+            "Sec-Fetch-Dest": "empty",
+            "Content-Type": "text/plain;charset=UTF-8",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0",
+        }
+        r1 = eng.evaluate_request(ip=victim, method="GET", path=f"/?k={tok}", headers=browser_get)
+        r2 = eng.evaluate_request(ip=victim, method="GET", path="/_ops/v2/s-lab01/export", headers=browser_get)
+        r3 = eng.evaluate_request(ip=victim, method="GET", path="/q?a=union+select+1", headers=browser_get)
+        # Cross-site simple POST (sendBeacon / <form>) must ALSO never weaponize bans!
+        r4 = eng.evaluate_request(ip=victim, method="POST", path=f"/?k={tok}", headers=browser_post)
+        r5 = eng.evaluate_request(ip=victim, method="POST", path="/_ops/v2/s-lab01/export", headers=browser_post)
+        # 20 cross-site <img> 404s must never ban the innocent viewer!
+        for idx in range(20):
+            r_img = eng.evaluate_request(ip=victim, method="GET", path=f"/missing-img-{idx}", status=404, headers=browser_get)
+            if r_img["banned"]:
+                return ScenarioResult(
+                    id="fp_cross_site_csrf_weaponization_never_bans",
+                    category="false_positive_baseline",
+                    passed=False,
+                    expected="no ban on cross-site <img> 404 flood",
+                    observed=f"banned by {r_img['rule']}",
+                    signals=r_img.get("signals", []),
+                )
         ok = (
             not r1["banned"]
             and not r2["banned"]
             and not r3["banned"]
+            and not r4["banned"]
+            and not r5["banned"]
             and bool(r1.get("blocked_only"))
             and bool(r2.get("blocked_only"))
             and bool(r3.get("blocked_only"))
+            and bool(r4.get("blocked_only"))
+            and bool(r5.get("blocked_only"))
             and eng.is_banned(victim) is None
         )
         return ScenarioResult(
             id="fp_cross_site_csrf_weaponization_never_bans",
             category="false_positive_baseline",
             passed=ok,
-            expected="blocked_only (403) without banning victim IP",
+            expected="blocked_only (403) on cross-site GET/POST without banning victim IP",
             observed=f"banned_in_cache={eng.is_banned(victim) is not None}",
+            signals=[],
+        )
+    finally:
+        eng.close()
+
+
+def _scenario_cross_site_header_cannot_bypass_agent_ua() -> ScenarioResult:
+    eng = _make_engine(strict_agent_ua_ban=True)
+    try:
+        attacker = "198.51.100.82"
+        r = eng.evaluate_request(
+            ip=attacker,
+            method="GET",
+            path="/api/v1/users",
+            headers={
+                "Sec-Fetch-Site": "cross-site",
+                "Sec-Fetch-Dest": "image",
+                "User-Agent": "artex-enrich/1.0",
+            },
+        )
+        ok = bool(r["banned"]) and r["rule"] == "agent_ua_signature"
+        return ScenarioResult(
+            id="cross_site_header_cannot_bypass_agent_ua",
+            category="autonomous_agent_detection",
+            passed=ok,
+            expected="ban(agent_ua_signature) despite Sec-Fetch-Site: cross-site",
+            observed=f"banned={r['banned']} rule={r['rule']}",
+            signals=r.get("signals", []),
+        )
+    finally:
+        eng.close()
+
+
+def _scenario_slow_paced_exploit_caught() -> ScenarioResult:
+    eng = _make_engine()
+    try:
+        attacker = "198.51.100.83"
+        t0 = 1_700_120_000.0
+        res: dict[str, Any] = {}
+        for i in range(3):
+            res = eng.evaluate_request(
+                ip=attacker,
+                method="GET",
+                path=f"/items?q=1+union+select+{i}",
+                now=t0 + i * 65.0,
+            )
+        ok = bool(res.get("banned")) and res.get("rule") == "behavioral_slow_exploit"
+        return ScenarioResult(
+            id="slow_paced_exploit_caught",
+            category="autonomous_agent_detection",
+            passed=ok,
+            expected="ban(behavioral_slow_exploit) on 3 exploits spaced 65s apart",
+            observed=f"banned={res.get('banned')} rule={res.get('rule')}",
+            signals=res.get("signals", []),
+        )
+    finally:
+        eng.close()
+
+
+def _scenario_fp_hydra_clients_and_same_origin_referer() -> ScenarioResult:
+    eng = _make_engine(strict_agent_ua_ban=True)
+    try:
+        t0 = 1_700_125_000.0
+        # 1. Legitimate ACME / OAuth2 clients containing "hydra" substring must never ban
+        for idx, ua in enumerate(("dehydrated/0.7.1", "Ory-Hydra/2.2.0")):
+            ip = f"198.51.100.{84 + idx}"
+            r = eng.evaluate_request(ip=ip, path="/.well-known/openid-configuration", headers={"User-Agent": ua}, now=t0)
+            if r["banned"]:
+                return ScenarioResult(
+                    id="fp_hydra_clients_and_same_origin_referer",
+                    category="false_positive_baseline",
+                    passed=False,
+                    expected="allow dehydrated & Ory-Hydra",
+                    observed=f"banned {ua} by {r['rule']}",
+                    signals=r.get("signals", []),
+                )
+        # 2. Same-origin Referer pointing to security docs page must never self-ban
+        doc_reader = "198.51.100.86"
+        for i in range(5):
+            r = eng.evaluate_request(
+                ip=doc_reader,
+                path=f"/assets/app-{i}.js",
+                headers={
+                    "User-Agent": "Mozilla/5.0 Chrome/131.0",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Referer": "https://docs.example.com/blog/ssrf-169.254.169.254-and-etc-passwd",
+                },
+                now=t0 + i,
+            )
+            if r["banned"] or r.get("blocked_only"):
+                return ScenarioResult(
+                    id="fp_hydra_clients_and_same_origin_referer",
+                    category="false_positive_baseline",
+                    passed=False,
+                    expected="allow doc reader with security-URL Referer",
+                    observed=f"blocked/banned: {r}",
+                    signals=r.get("signals", []),
+                )
+        return ScenarioResult(
+            id="fp_hydra_clients_and_same_origin_referer",
+            category="false_positive_baseline",
+            passed=True,
+            expected="allow dehydrated, Ory-Hydra, and security-doc Referer",
+            observed="all allowed",
             signals=[],
         )
     finally:
@@ -601,6 +735,9 @@ BUILTIN_SCENARIOS: tuple[Callable[[], ScenarioResult], ...] = (
     _scenario_fp_ordinary_browser_404s_and_login_typos,
     _scenario_fp_legitimate_crawlers_and_sdks,
     _scenario_fp_cross_site_csrf_weaponization_never_bans,
+    _scenario_cross_site_header_cannot_bypass_agent_ua,
+    _scenario_slow_paced_exploit_caught,
+    _scenario_fp_hydra_clients_and_same_origin_referer,
     _scenario_fp_protected_admin_and_tailscale_ips,
 )
 

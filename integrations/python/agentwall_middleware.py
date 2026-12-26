@@ -12,6 +12,7 @@ Security invariants:
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import hashlib
 import hmac
@@ -32,10 +33,41 @@ DEFAULT_CANARY_PREFIXES = ("ak_live_", "sk_live_")
 TOKEN_SALT_HEX_LEN = 8
 TOKEN_TAG_HEX_LEN = 24
 TOKEN_BODY_HEX_LEN = TOKEN_SALT_HEX_LEN + TOKEN_TAG_HEX_LEN
-MAX_TOKEN_CANDIDATES = 16
+PER_VALUE_TOKEN_CANDIDATES = 8
+MAX_TOKEN_CANDIDATES_TOTAL = 64
 MAX_TOKEN_SCAN_BYTES = 4096
 MAX_TELEMETRY_QUEUE = 500
+MAX_LOCAL_BANS = 50000
 MAX_BANS_RESPONSE_BYTES = 16 * 1024 * 1024
+
+_OFFENSIVE_UA_MARKERS = (
+    "artex-enrich/",
+    "norma/",
+    "cyberstrike",
+    "sqlmap",
+    "nuclei",
+    "nikto",
+    "ffuf",
+    "gobuster",
+    "feroxbuster",
+    "wpscan",
+)
+_NON_BROWSER_UA_TOKENS = _OFFENSIVE_UA_MARKERS + (
+    "curl/",
+    "wget/",
+    "python-requests",
+    "python-urllib",
+    "python/",
+    "go-http-client",
+    "httpx",
+    "aiohttp",
+    "okhttp",
+    "axios/",
+    "undici",
+    "node-fetch",
+)
+_CORS_SIMPLE_CTS = frozenset({"", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data"})
+_CORS_POST_DESTS = frozenset({"", "empty", "document", "iframe", "frame"})
 
 _PROTECTED_NETS = (
     ipaddress.ip_network("0.0.0.0/8"),
@@ -66,6 +98,9 @@ def normalize_ip(raw: str | None) -> str:
     s = raw.strip()
     if s.startswith("[") and "]" in s:
         s = s[1 : s.index("]")]
+    elif s.count(":") == 1 and "." in s:
+        # Strip IPv4:port (matches daemon.py, Node, and Go SDKs)
+        s = s.split(":", 1)[0]
     if "%" in s:
         s = s.split("%", 1)[0]
     try:
@@ -195,40 +230,74 @@ class AgentWallASGIMiddleware:
                 return False
             return True
 
+    def _set_local_ban_locked(self, ip: str, expires_at: float, now: float | None = None) -> None:
+        if not ip or is_protected_ip(ip):
+            return
+        if ip not in self._bans and len(self._bans) >= MAX_LOCAL_BANS:
+            ts = time.time() if now is None else now
+            expired = [k for k, v in self._bans.items() if v <= ts]
+            for k in expired:
+                self._bans.pop(k, None)
+            if len(self._bans) >= MAX_LOCAL_BANS:
+                self._bans.pop(next(iter(self._bans)), None)
+        self._bans[ip] = expires_at
+
     def _scan_values(self, values: list[str]) -> str | None:
         if not self._token_re:
             return None
         seen: set[str] = set()
-        checked = 0
+        total_checked = 0
         for val in values:
             if not val:
                 continue
-            for tok in self._token_re.findall(val[:MAX_TOKEN_SCAN_BYTES]):
-                if tok in seen:
-                    continue
-                seen.add(tok)
-                if checked >= MAX_TOKEN_CANDIDATES:
-                    return None
-                checked += 1
-                if verify_honeytoken(tok, hmac_secret=self.hmac_secret, prefixes=self.canary_prefixes):
-                    return tok
+            bounded = val[:MAX_TOKEN_SCAN_BYTES]
+            expanded = [bounded]
+            if "%" in bounded:
+                expanded.append(urllib.parse.unquote_plus(bounded))
+            stripped = bounded.lstrip()
+            if stripped.lower().startswith("basic "):
+                try:
+                    dec = base64.b64decode(stripped[6:].strip()[:256], validate=False).decode("utf-8", errors="ignore")
+                    if dec:
+                        expanded.append(dec)
+                except Exception:
+                    pass
+            per_val_checked = 0
+            for text in expanded:
+                for tok in self._token_re.findall(text):
+                    if tok in seen:
+                        continue
+                    seen.add(tok)
+                    if per_val_checked >= PER_VALUE_TOKEN_CANDIDATES or total_checked >= MAX_TOKEN_CANDIDATES_TOTAL:
+                        break
+                    per_val_checked += 1
+                    total_checked += 1
+                    if verify_honeytoken(tok, hmac_secret=self.hmac_secret, prefixes=self.canary_prefixes):
+                        return tok
+                if per_val_checked >= PER_VALUE_TOKEN_CANDIDATES or total_checked >= MAX_TOKEN_CANDIDATES_TOTAL:
+                    break
         return None
 
     def _detect_verified_honeytoken_with_source(self, scope: dict[str, Any]) -> tuple[str, bool] | None:
         if not self.hmac_secret or not self._token_re:
             return None
-        auth_hdrs = {b"authorization", b"proxy-authorization", b"x-api-key", b"x-auth-token"}
+        auth_order = (b"authorization", b"proxy-authorization", b"x-api-key", b"x-auth-token")
         url_hdrs = {b"cookie", b"referer"}
-        auth_vals: list[str] = []
+        auth_by_key: dict[bytes, list[str]] = {k: [] for k in auth_order}
         url_vals: list[str] = []
         for raw_k, raw_v in scope.get("headers", []):
             low_k = raw_k.lower()
-            if low_k in auth_hdrs:
-                auth_vals.append(raw_v.decode("latin-1", errors="ignore"))
+            if low_k in auth_by_key:
+                if len(auth_by_key[low_k]) < 4:
+                    auth_by_key[low_k].append(raw_v.decode("latin-1", errors="ignore"))
             elif low_k in url_hdrs:
-                url_vals.append(raw_v.decode("latin-1", errors="ignore"))
+                if len(url_vals) < 8:
+                    url_vals.append(raw_v.decode("latin-1", errors="ignore"))
 
-        # Scan unforgeable auth headers FIRST with dedicated budget
+        # Scan unforgeable auth headers in deterministic order with per-value budgets
+        auth_vals: list[str] = []
+        for hk in auth_order:
+            auth_vals.extend(auth_by_key[hk])
         tok = self._scan_values(auth_vals)
         if tok:
             return tok, True
@@ -246,25 +315,55 @@ class AgentWallASGIMiddleware:
         return res[0] if res else None
 
     @staticmethod
-    def _get_telemetry_meta(scope: dict[str, Any]) -> tuple[str, str, str, str]:
-        site = ""
-        dest = ""
-        ua = ""
+    def _get_telemetry_meta(scope: dict[str, Any]) -> dict[str, str]:
+        meta: dict[str, str] = {}
         host = ""
         fwd_host = ""
         for raw_k, raw_v in scope.get("headers", []):
             low = raw_k.lower()
             if low == b"sec-fetch-site":
-                site = raw_v.decode("latin-1", errors="ignore").strip().lower()[:64]
+                meta["sec_fetch_site"] = raw_v.decode("latin-1", errors="ignore").strip().lower()[:64]
+            elif low == b"sec-fetch-mode":
+                meta["sec_fetch_mode"] = raw_v.decode("latin-1", errors="ignore").strip().lower()[:64]
             elif low == b"sec-fetch-dest":
-                dest = raw_v.decode("latin-1", errors="ignore").strip().lower()[:64]
+                meta["sec_fetch_dest"] = raw_v.decode("latin-1", errors="ignore").strip().lower()[:64]
+            elif low == b"content-type":
+                meta["content_type"] = raw_v.decode("latin-1", errors="ignore").split(";", 1)[0].strip().lower()[:64]
             elif low == b"user-agent":
-                ua = raw_v.decode("latin-1", errors="ignore").strip()[:160]
+                meta["user_agent"] = raw_v.decode("latin-1", errors="ignore").strip()[:160]
+            elif low == b"x-api-version":
+                meta["x_api_version"] = raw_v.decode("latin-1", errors="ignore").strip()[:128]
+            elif low == b"origin":
+                meta["origin"] = raw_v.decode("latin-1", errors="ignore").strip()[:160]
             elif low == b"x-forwarded-host":
                 fwd_host = raw_v.decode("latin-1", errors="ignore").strip()[:128]
             elif low == b"host":
                 host = raw_v.decode("latin-1", errors="ignore").strip()[:128]
-        return site, dest, ua, (fwd_host or host)
+        if fwd_host or host:
+            meta["host"] = fwd_host or host
+        return meta
+
+    @staticmethod
+    def _is_browser_cross_site(method: str, meta: dict[str, str]) -> bool:
+        m = method.upper()
+        if m not in {"GET", "HEAD", "POST"}:
+            return False
+        if meta.get("sec_fetch_site") != "cross-site":
+            return False
+        ua_low = meta.get("user_agent", "").lower()
+        if any(tok in ua_low for tok in _NON_BROWSER_UA_TOKENS):
+            return False
+        dest = meta.get("sec_fetch_dest", "")
+        mode = meta.get("sec_fetch_mode", "")
+        if not dest and not mode:
+            return False
+        if m == "POST":
+            if dest not in _CORS_POST_DESTS:
+                return False
+            ct = meta.get("content_type", "")
+            if ct and ct not in _CORS_SIMPLE_CTS:
+                return False
+        return True
 
     def _sync_bans_blocking(self) -> bool:
         req = urllib.request.Request(
@@ -390,11 +489,11 @@ class AgentWallASGIMiddleware:
         if hit:
             verified_tok, via_auth_header = hit
             method = str(scope.get("method", "GET")).upper()
-            sec_site, sec_dest, ua, host_hdr = self._get_telemetry_meta(scope)
-            cross_site_get_head = method in {"GET", "HEAD"} and sec_site == "cross-site"
-            if (not cross_site_get_head or via_auth_header) and ip and not is_protected_ip(ip):
+            meta = self._get_telemetry_meta(scope)
+            cross_site = self._is_browser_cross_site(method, meta)
+            if (not cross_site or via_auth_header) and ip and not is_protected_ip(ip):
                 with self._lock:
-                    self._bans[ip] = now + 7 * 86400
+                    self._set_local_ban_locked(ip, now + 7 * 86400, now=now)
                 payload: dict[str, Any] = {
                     "ip": ip,
                     "method": method,
@@ -402,15 +501,8 @@ class AgentWallASGIMiddleware:
                     "status": 403,
                     "canary_token": verified_tok,
                     "canary_token_via_header": via_auth_header,
+                    **meta,
                 }
-                if sec_site:
-                    payload["sec_fetch_site"] = sec_site
-                if sec_dest:
-                    payload["sec_fetch_dest"] = sec_dest
-                if ua:
-                    payload["user_agent"] = ua
-                if host_hdr:
-                    payload["host"] = host_hdr
                 # Use bounded telemetry queue with immediate flush (fast ban propagation, zero thread explosion)
                 self._enqueue_telemetry(payload, immediate=True)
             await self._send_403(send)
@@ -426,20 +518,16 @@ class AgentWallASGIMiddleware:
         await self.app(scope, receive, wrapped_send)
 
         code = status_holder["code"]
-        if 400 <= code < 500 and ip and not is_protected_ip(ip):
-            sec_site, sec_dest, ua, host_hdr = self._get_telemetry_meta(scope)
-            ev: dict[str, Any] = {
-                "ip": ip,
-                "method": str(scope.get("method", "GET")).upper(),
-                "path": str(scope.get("path", "/"))[:256],
-                "status": code,
-            }
-            if sec_site:
-                ev["sec_fetch_site"] = sec_site
-            if sec_dest:
-                ev["sec_fetch_dest"] = sec_dest
-            if ua:
-                ev["user_agent"] = ua
-            if host_hdr:
-                ev["host"] = host_hdr
-            self._enqueue_telemetry(ev)
+        if ip and not is_protected_ip(ip):
+            meta = self._get_telemetry_meta(scope)
+            ua_low = meta.get("user_agent", "").lower()
+            is_offensive_ua = any(m in ua_low for m in _OFFENSIVE_UA_MARKERS)
+            if (400 <= code < 500) or is_offensive_ua:
+                ev: dict[str, Any] = {
+                    "ip": ip,
+                    "method": str(scope.get("method", "GET")).upper(),
+                    "path": str(scope.get("path", "/"))[:256],
+                    "status": code,
+                    **meta,
+                }
+                self._enqueue_telemetry(ev)

@@ -18,9 +18,41 @@ export const DEFAULT_LURE_PREFIX = "/_ops/v2/";
 const TOKEN_SALT_HEX_LEN = 8;
 const TOKEN_TAG_HEX_LEN = 24;
 const TOKEN_BODY_HEX_LEN = TOKEN_SALT_HEX_LEN + TOKEN_TAG_HEX_LEN;
-const MAX_TOKEN_CANDIDATES = 16;
+const PER_VALUE_TOKEN_CANDIDATES = 8;
+const MAX_TOKEN_CANDIDATES_TOTAL = 64;
 const MAX_TOKEN_SCAN_BYTES = 4096;
 const MAX_TELEMETRY_QUEUE = 500;
+const MAX_LOCAL_BANS = 50000;
+
+const _OFFENSIVE_UA_MARKERS = [
+  "artex-enrich/",
+  "norma/",
+  "cyberstrike",
+  "sqlmap",
+  "nuclei",
+  "nikto",
+  "ffuf",
+  "gobuster",
+  "feroxbuster",
+  "wpscan",
+];
+const _NON_BROWSER_UA_TOKENS = [
+  ..._OFFENSIVE_UA_MARKERS,
+  "curl/",
+  "wget/",
+  "python-requests",
+  "python-urllib",
+  "python/",
+  "go-http-client",
+  "httpx",
+  "aiohttp",
+  "okhttp",
+  "axios/",
+  "undici",
+  "node-fetch",
+];
+const _CORS_SIMPLE_CTS = new Set(["", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data"]);
+const _CORS_POST_DESTS = new Set(["", "empty", "document", "iframe", "frame"]);
 
 export const CANARY_EXACT_PATHS = new Set([
   "/.env",
@@ -230,28 +262,88 @@ function _getHeaderCI(headers, name) {
   return "";
 }
 
-function isCrossSiteGetOrHead(method, headers) {
+function _getHeaderValuesCI(headers, name) {
+  if (!headers) return [];
+  const target = name.toLowerCase();
+  const out = [];
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) {
+      if (Array.isArray(v)) {
+        for (const item of v) {
+          if (typeof item === "string" && item) out.push(item);
+        }
+      } else if (typeof v === "string" && v) {
+        out.push(v);
+      }
+    }
+  }
+  return out.slice(0, 4);
+}
+
+function isBrowserCrossSite(method, headers) {
   const m = String(method || "GET").toUpperCase();
-  if (m !== "GET" && m !== "HEAD") return false;
-  return _getHeaderCI(headers, "sec-fetch-site").trim().toLowerCase() === "cross-site";
+  if (m !== "GET" && m !== "HEAD" && m !== "POST") return false;
+  if (_getHeaderCI(headers, "sec-fetch-site").trim().toLowerCase() !== "cross-site") return false;
+  const ua = _getHeaderCI(headers, "user-agent").trim().toLowerCase();
+  if (_NON_BROWSER_UA_TOKENS.some((t) => ua.includes(t))) return false;
+  const dest = _getHeaderCI(headers, "sec-fetch-dest").trim().toLowerCase();
+  const mode = _getHeaderCI(headers, "sec-fetch-mode").trim().toLowerCase();
+  if (!dest && !mode) return false;
+  if (m === "POST") {
+    if (!_CORS_POST_DESTS.has(dest)) return false;
+    const ct = _getHeaderCI(headers, "content-type").split(";", 1)[0].trim().toLowerCase();
+    if (ct && !_CORS_SIMPLE_CTS.has(ct)) return false;
+  }
+  return true;
+}
+
+function _expandScanStrings(rawVal) {
+  const bounded = rawVal.slice(0, MAX_TOKEN_SCAN_BYTES);
+  const out = [bounded];
+  if (bounded.includes("%")) {
+    try {
+      out.push(decodeURIComponent(bounded.replace(/\+/g, " ")));
+    } catch {
+      // ignore malformed %
+    }
+  }
+  const trimmed = bounded.trimStart();
+  if (trimmed.toLowerCase().startsWith("basic ")) {
+    try {
+      const dec = Buffer.from(trimmed.slice(6).trim().slice(0, 256), "base64").toString("utf8");
+      if (dec) out.push(dec);
+    } catch {
+      // ignore invalid base64
+    }
+  }
+  return out;
 }
 
 function _scanCandidates(rawValues, rx, hmacSecret, prefixes) {
   const seen = new Set();
-  let checked = 0;
+  let totalChecked = 0;
   for (const rawVal of rawValues) {
     const vals = Array.isArray(rawVal) ? rawVal : [rawVal];
     for (const val of vals) {
       if (typeof val !== "string" || !val) continue;
-      const matches = val.slice(0, MAX_TOKEN_SCAN_BYTES).match(rx);
-      if (!matches) continue;
-      for (const tok of matches) {
-        if (seen.has(tok)) continue;
-        seen.add(tok);
-        if (checked >= MAX_TOKEN_CANDIDATES) return null;
-        checked += 1;
-        if (verifyHoneytoken(tok, { hmacSecret, prefixes })) {
-          return tok;
+      let perValChecked = 0;
+      for (const text of _expandScanStrings(val)) {
+        const matches = text.match(rx);
+        if (!matches) continue;
+        for (const tok of matches) {
+          if (seen.has(tok)) continue;
+          seen.add(tok);
+          if (perValChecked >= PER_VALUE_TOKEN_CANDIDATES || totalChecked >= MAX_TOKEN_CANDIDATES_TOTAL) {
+            break;
+          }
+          perValChecked += 1;
+          totalChecked += 1;
+          if (verifyHoneytoken(tok, { hmacSecret, prefixes })) {
+            return tok;
+          }
+        }
+        if (perValChecked >= PER_VALUE_TOKEN_CANDIDATES || totalChecked >= MAX_TOKEN_CANDIDATES_TOTAL) {
+          break;
         }
       }
     }
@@ -271,19 +363,21 @@ export function detectVerifiedHoneytokenWithSource({
     `(?<![A-Za-z0-9_])(?:${sorted.map(escapeRegex).join("|")})[0-9a-f]{${TOKEN_BODY_HEX_LEN}}(?![0-9a-fA-F])`,
     "g"
   );
-  // Scan unforgeable auth headers FIRST with their own dedicated budget (immune to query padding & CSRF)
+  // Scan unforgeable auth headers FIRST with case-insensitive lookup & per-header budgets
   const authHeaderVals = [
-    headers.authorization,
-    headers.Authorization,
-    headers["proxy-authorization"],
-    headers["x-api-key"],
-    headers["X-API-Key"],
-    headers["x-auth-token"],
+    ..._getHeaderValuesCI(headers, "authorization"),
+    ..._getHeaderValuesCI(headers, "proxy-authorization"),
+    ..._getHeaderValuesCI(headers, "x-api-key"),
+    ..._getHeaderValuesCI(headers, "x-auth-token"),
   ];
   const viaAuth = _scanCandidates(authHeaderVals, rx, hmacSecret, prefixes);
   if (viaAuth) return { token: viaAuth, viaAuthHeader: true };
 
-  const urlVals = [url, headers.cookie, headers.Cookie, headers.referer, headers.Referer];
+  const urlVals = [
+    url,
+    ..._getHeaderValuesCI(headers, "cookie"),
+    ..._getHeaderValuesCI(headers, "referer"),
+  ];
   const viaUrl = _scanCandidates(urlVals, rx, hmacSecret, prefixes);
   if (viaUrl) return { token: viaUrl, viaAuthHeader: false };
   return null;
@@ -415,6 +509,23 @@ export class AgentWallClient {
     }
   }
 
+  _setLocalBan(ip, expMs) {
+    const canon = normalizeIp(ip);
+    if (!canon || isProtectedIp(canon) || !Number.isFinite(expMs)) return;
+    if (!this._bans.has(canon) && this._bans.size >= MAX_LOCAL_BANS) {
+      const nowMs = Date.now();
+      for (const [k, v] of this._bans) {
+        if (v <= nowMs) this._bans.delete(k);
+        if (this._bans.size < MAX_LOCAL_BANS) break;
+      }
+      if (this._bans.size >= MAX_LOCAL_BANS) {
+        const oldestKey = this._bans.keys().next().value;
+        if (oldestKey !== undefined) this._bans.delete(oldestKey);
+      }
+    }
+    this._bans.set(canon, expMs);
+  }
+
   enqueueTelemetry({ ip, method = "GET", url = "/", status = 200, headers = {} }) {
     const canon = normalizeIp(ip);
     if (!canon || isProtectedIp(canon)) return;
@@ -424,13 +535,17 @@ export class AgentWallClient {
       hmacSecret: this.hmacSecret,
       prefixes: this.canaryPrefixes,
     });
-    const crossSite = isCrossSiteGetOrHead(method, headers);
+    const crossSite = isBrowserCrossSite(method, headers);
     const secFetchSite = _getHeaderCI(headers, "sec-fetch-site");
+    const secFetchMode = _getHeaderCI(headers, "sec-fetch-mode");
     const secFetchDest = _getHeaderCI(headers, "sec-fetch-dest");
+    const contentType = _getHeaderCI(headers, "content-type").split(";", 1)[0].trim().slice(0, 64);
     const userAgent = _getHeaderCI(headers, "user-agent").replace(/[\r\n\x00-\x1f]/g, "").slice(0, 160);
     const hostHdr = (_getHeaderCI(headers, "x-forwarded-host") || _getHeaderCI(headers, "host"))
       .replace(/[\r\n\x00-\x1f]/g, "")
       .slice(0, 128);
+    const xApiVersion = _getHeaderCI(headers, "x-api-version").replace(/[\r\n\x00-\x1f]/g, "").slice(0, 128);
+    const originHdr = _getHeaderCI(headers, "origin").replace(/[\r\n\x00-\x1f]/g, "").slice(0, 160);
     const sendToken = hit && (!crossSite || hit.viaAuthHeader) ? hit.token : null;
     if (this._telemetryQueue.length >= MAX_TELEMETRY_QUEUE) {
       this._telemetryQueue.shift();
@@ -441,9 +556,13 @@ export class AgentWallClient {
       path: sanitizeTelemetryPath(url),
       status: Number(status) || 0,
       ...(secFetchSite ? { sec_fetch_site: secFetchSite } : {}),
+      ...(secFetchMode ? { sec_fetch_mode: secFetchMode } : {}),
       ...(secFetchDest ? { sec_fetch_dest: secFetchDest } : {}),
+      ...(contentType ? { content_type: contentType } : {}),
       ...(userAgent ? { user_agent: userAgent } : {}),
       ...(hostHdr ? { host: hostHdr } : {}),
+      ...(xApiVersion ? { x_api_version: xApiVersion } : {}),
+      ...(originHdr ? { origin: originHdr } : {}),
       ...(sendToken ? { canary_token: sendToken } : {}),
       ...(sendToken && hit.viaAuthHeader ? { canary_token_via_header: true } : {}),
     });
@@ -505,9 +624,11 @@ export class AgentWallClient {
       hmacSecret: this.hmacSecret,
       prefixes: this.canaryPrefixes,
     });
-    const crossSite = isCrossSiteGetOrHead(method, headers);
+    const crossSite = isBrowserCrossSite(method, headers);
     const secFetchSite = _getHeaderCI(headers, "sec-fetch-site");
+    const secFetchMode = _getHeaderCI(headers, "sec-fetch-mode");
     const secFetchDest = _getHeaderCI(headers, "sec-fetch-dest");
+    const contentType = _getHeaderCI(headers, "content-type").split(";", 1)[0].trim().slice(0, 64);
     const userAgent = _getHeaderCI(headers, "user-agent").replace(/[\r\n\x00-\x1f]/g, "").slice(0, 160);
     const hostHdr = (_getHeaderCI(headers, "x-forwarded-host") || _getHeaderCI(headers, "host"))
       .replace(/[\r\n\x00-\x1f]/g, "")
@@ -519,7 +640,9 @@ export class AgentWallClient {
       path: sanitizeTelemetryPath(url),
       status: Number(status) || 0,
       ...(secFetchSite ? { sec_fetch_site: secFetchSite } : {}),
+      ...(secFetchMode ? { sec_fetch_mode: secFetchMode } : {}),
       ...(secFetchDest ? { sec_fetch_dest: secFetchDest } : {}),
+      ...(contentType ? { content_type: contentType } : {}),
       ...(userAgent ? { user_agent: userAgent } : {}),
       ...(hostHdr ? { host: hostHdr } : {}),
       ...(sendToken ? { canary_token: sendToken } : {}),
@@ -571,13 +694,11 @@ export class AgentWallClient {
         prefixes: this.canaryPrefixes,
       });
       if (hit) {
-        const crossSite = isCrossSiteGetOrHead(req.method, req.headers);
-        // Guard against cross-site <img>/<iframe>/fetch(no-cors)/Referer ban weaponization
+        const crossSite = isBrowserCrossSite(req.method, req.headers);
+        // Guard against cross-site <img>/<iframe>/fetch(no-cors)/sendBeacon/Referer ban weaponization
         if (!crossSite || hit.viaAuthHeader) {
-          // NEVER locally ban a protected/loopback/proxy IP (prevents 1-request reverse-proxy self-DoS!)
-          if (ip && !isProtectedIp(ip)) {
-            this._bans.set(ip, Date.now() + 7 * 86400 * 1000);
-          }
+          // NEVER locally ban a protected/loopback/proxy IP; cap map size during daemon outage
+          this._setLocalBan(ip, Date.now() + 7 * 86400 * 1000);
           void this.reportTelemetry({
             ip,
             method: req.method,
@@ -593,16 +714,25 @@ export class AgentWallClient {
       }
 
       res.on("finish", () => {
-        if (res.statusCode >= 400 && res.statusCode < 500) {
+        const userAgent = _getHeaderCI(req.headers, "user-agent");
+        const isOffensiveUa = _OFFENSIVE_UA_MARKERS.some((m) => userAgent.toLowerCase().includes(m));
+        if ((res.statusCode >= 400 && res.statusCode < 500) || isOffensiveUa) {
           const secFetchSite = _getHeaderCI(req.headers, "sec-fetch-site");
+          const secFetchMode = _getHeaderCI(req.headers, "sec-fetch-mode");
           const secFetchDest = _getHeaderCI(req.headers, "sec-fetch-dest");
-          const userAgent = _getHeaderCI(req.headers, "user-agent");
+          const contentType = _getHeaderCI(req.headers, "content-type");
           const hostHdr = _getHeaderCI(req.headers, "x-forwarded-host") || _getHeaderCI(req.headers, "host");
+          const xApiVersion = _getHeaderCI(req.headers, "x-api-version");
+          const originHdr = _getHeaderCI(req.headers, "origin");
           const safeHeaders = {};
           if (secFetchSite) safeHeaders["sec-fetch-site"] = secFetchSite;
+          if (secFetchMode) safeHeaders["sec-fetch-mode"] = secFetchMode;
           if (secFetchDest) safeHeaders["sec-fetch-dest"] = secFetchDest;
+          if (contentType) safeHeaders["content-type"] = contentType;
           if (userAgent) safeHeaders["user-agent"] = userAgent;
           if (hostHdr) safeHeaders["host"] = hostHdr;
+          if (xApiVersion) safeHeaders["x-api-version"] = xApiVersion;
+          if (originHdr) safeHeaders["origin"] = originHdr;
           this.enqueueTelemetry({
             ip,
             method: req.method,

@@ -357,17 +357,71 @@ def _parse_str_tuple(raw: str | None, default: tuple[str, ...]) -> tuple[str, ..
     return tuple(p.strip().lower() for p in raw.split(",") if p.strip())
 
 
-def _drop_ambient_capabilities() -> None:
-    """Clear Linux ambient capabilities (PR_CAP_AMBIENT_CLEAR_ALL) before alerting/subprocesses."""
+def _drop_ambient_capabilities() -> dict[str, bool]:
+    """Drop Linux ambient, effective, permitted, and inheritable capabilities before alerting.
+
+    Prevents retained CAP_DAC_READ_SEARCH / CAP_SYS_PTRACE from remaining active during
+    outbound TLS/HTTP alert delivery or helper execution.
+    """
+    status = {"ambient_cleared": False, "capset_dropped": False}
     if sys.platform != "linux":
-        return
+        return status
     try:
         import ctypes
-        libc = ctypes.CDLL(None)
-        # PR_CAP_AMBIENT = 47, PR_CAP_AMBIENT_CLEAR_ALL = 4
-        libc.prctl(47, 4, 0, 0, 0)
+        import platform
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        # 1. Clear ambient capabilities: PR_CAP_AMBIENT = 47, PR_CAP_AMBIENT_CLEAR_ALL = 4
+        if libc.prctl(47, 4, 0, 0, 0) == 0:
+            status["ambient_cleared"] = True
+
+        # 2. Drop CapEff / CapPrm / CapInh permanently via Linux capset(2) v3 ABI
+        class _CapUserHeader(ctypes.Structure):
+            _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int32)]
+
+        class _CapUserData(ctypes.Structure):
+            _fields_ = [
+                ("effective", ctypes.c_uint32),
+                ("permitted", ctypes.c_uint32),
+                ("inheritable", ctypes.c_uint32),
+            ]
+
+        sys_capset_map = {
+            "x86_64": 126,
+            "aarch64": 91,
+            "riscv64": 91,
+            "armv7l": 185,
+        }
+        sys_nr = sys_capset_map.get(platform.machine().lower())
+        if sys_nr is not None:
+            hdr = _CapUserHeader(version=0x20080522, pid=0)
+            data = (_CapUserData * 2)()
+            if libc.syscall(sys_nr, ctypes.byref(hdr), ctypes.byref(data)) == 0:
+                status["capset_dropped"] = True
     except Exception:
         pass
+    return status
+
+
+def _extract_live_tcp_listen_ports(ss_listen_output: str) -> set[int]:
+    """Parse active local TCP LISTEN ports from `ss -tulnpH` output."""
+    ports: set[int] = set()
+    for raw_line in ss_listen_output.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("Netid") or line.startswith("State"):
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        if parts[0].lower() in {"tcp", "tcp6"} and parts[1].upper() == "LISTEN":
+            _, port, _ = _split_addr_port(parts[4])
+            if port is not None:
+                ports.add(port)
+        elif parts[0].upper() == "LISTEN":
+            _, port, _ = _split_addr_port(parts[3])
+            if port is not None:
+                ports.add(port)
+    return ports
 
 
 def run_sentinel(
@@ -399,22 +453,46 @@ def run_sentinel(
         DEFAULT_WATCHED_PROC_PREFIXES,
     )
 
-    _, listen_out = _run_cmd(["ss", "-tulnpH"])
-    _, egress_out = _run_cmd(["ss", "-tnpH", "state", "established"])
+    listen_rc, listen_out = _run_cmd(["ss", "-tulnpH"])
+    egress_rc, egress_out = _run_cmd(["ss", "-tnpH", "state", "established"])
 
-    # Drop ambient capabilities immediately after socket inspection so alert helpers never inherit them
+    # Drop ALL capabilities (ambient + effective/permitted/inheritable) immediately after socket inspection
     _drop_ambient_capabilities()
 
-    public_listeners = parse_public_listeners(
-        listen_out, allowed_ports=allowed_listen, allowed_udp_ports=allowed_udp
+    sensor_errors: list[str] = []
+    if listen_rc != 0:
+        sensor_errors.append(f"ss -tulnpH failed (exit={listen_rc})")
+    if egress_rc != 0:
+        sensor_errors.append(f"ss -tnpH failed (exit={egress_rc})")
+
+    # Compute active local TCP LISTEN ports dynamically from ss output
+    live_listen_ports = _extract_live_tcp_listen_ports(listen_out) if listen_rc == 0 else set()
+    if os.environ.get("AGENTWALL_SENTINEL_ALLOWED_LOCAL_PORTS"):
+        effective_local_inbound = allowed_local_in | live_listen_ports
+    else:
+        effective_local_inbound = live_listen_ports
+
+    public_listeners = (
+        parse_public_listeners(listen_out, allowed_ports=allowed_listen, allowed_udp_ports=allowed_udp)
+        if listen_rc == 0
+        else []
     )
-    suspicious_egress = parse_suspicious_egress(
-        egress_out,
-        watched_procs=watched_procs,
-        allowed_ports=allowed_egress,
-        allowed_local_ports=allowed_local_in,
-        allow_rfc1918_egress=allow_rfc1918,
+    suspicious_egress = (
+        parse_suspicious_egress(
+            egress_out,
+            watched_procs=watched_procs,
+            allowed_ports=allowed_egress,
+            allowed_local_ports=effective_local_inbound,
+            allow_rfc1918_egress=allow_rfc1918,
+        )
+        if egress_rc == 0
+        else []
     )
+    if egress_rc == 0:
+        estab_lines = [ln for ln in egress_out.splitlines() if ln.strip() and not ln.startswith(("State", "Netid"))]
+        resolved_pids = sum(1 for ln in estab_lines if _extract_processes(ln))
+        if len(estab_lines) >= 3 and resolved_pids == 0:
+            sensor_errors.append("ss -tnpH returned 0 process PIDs (capability or HidePid restriction)")
     defense = (
         check_defense_health(service_name)
         if check_service
@@ -450,6 +528,16 @@ def run_sentinel(
             details=item,
         )
 
+    if sensor_errors:
+        dispatcher.dispatch(
+            rule="sentinel_sensor_error",
+            ip="ss",
+            severity="URGENT",
+            title="Sentinel: host socket sensor failure",
+            message="; ".join(sensor_errors),
+            details={"errors": sensor_errors},
+        )
+
     if check_service and not defense["active"]:
         dispatcher.dispatch(
             rule="sentinel_defense_down",
@@ -464,7 +552,8 @@ def run_sentinel(
         "public_listeners": public_listeners,
         "suspicious_egress": suspicious_egress,
         "defense": defense,
-        "ok": not public_listeners and not suspicious_egress and defense["active"],
+        "errors": sensor_errors,
+        "ok": not public_listeners and not suspicious_egress and not sensor_errors and defense["active"],
     }
 
     if emit_json:

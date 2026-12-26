@@ -287,6 +287,40 @@ describe("AgentWall Node client (stealth HMAC)", () => {
       assert.equal(last.canary_token, verifiedTok);
       assert.equal(JSON.stringify(last).includes("victim@example.com"), false);
       assert.equal(JSON.stringify(last).includes("secret-cookie"), false);
+
+      // 8. Case-insensitive headers & per-header budget: dummies in Proxy-Authorization cannot mask X-Api-Key
+      const dummyHdr = Array.from({ length: 20 }, (_, i) => `ak_live_${String(i).padStart(32, "0")}`).join(" ");
+      assert.equal(
+        detectVerifiedHoneytoken({
+          url: "/api/data",
+          headers: {
+            "Proxy-Authorization": dummyHdr,
+            "X-Api-Key": verifiedTok,
+          },
+          hmacSecret,
+        }),
+        verifiedTok
+      );
+
+      // 9. Cross-site simple POST (sendBeacon) with URL honeytoken returns 403 WITHOUT banning victim
+      const resPostCs = { statusCode: 200, setHeader() {}, on() {}, end() {} };
+      mw(
+        {
+          clientIp: "203.0.113.96",
+          method: "POST",
+          url: `/beacon?k=${verifiedTok}`,
+          headers: {
+            "sec-fetch-site": "cross-site",
+            "sec-fetch-mode": "no-cors",
+            "sec-fetch-dest": "empty",
+            "content-type": "text/plain",
+          },
+        },
+        resPostCs,
+        () => assert.fail("next() must not be called")
+      );
+      assert.equal(resPostCs.statusCode, 403);
+      assert.equal(client.isBanned("203.0.113.96"), false);
     });
 
     it("fails open cleanly when AgentWall daemon is unreachable", async () => {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import worker, {
+  getActiveDecoyPaths,
   mintStealthHoneytoken,
   normalizeMatchPath,
   verifyStealthHoneytoken,
@@ -42,6 +43,7 @@ describe("AgentWall Cloudflare Worker (zero-VPS edge edition)", () => {
     const env = {
       AGENTWALL_HMAC_SECRET: secret,
       AGENTWALL_CANARY_PREFIX: prefix,
+      AGENTWALL_CANARY_PROFILE: "all",
       AGENTWALL_LURE_PREFIX: lurePrefix,
       AGENTWALL_BANS: kv,
     };
@@ -165,5 +167,57 @@ describe("AgentWall Cloudflare Worker (zero-VPS edge edition)", () => {
       else assert.equal(r.status, 404);
     }
     assert.ok(activeCount <= 1, `Sparse mode must expose at most 1 sensitive artifact family, got ${activeCount}`);
+
+    // 8. Secondary prefix detection + per-header budget + cross-site simple POST protection
+    const secPrefix = "sk_" + "live_";
+    const secTok = await mintStealthHoneytoken(secret, "203.0.113.105", secPrefix);
+    const dummyHdr = Array.from({ length: 20 }, (_, i) => `ak_live_${String(i).padStart(32, "0")}`).join(" ");
+    const rSec = await worker.fetch(
+      new Request("https://app.example.com/api/v1/billing", {
+        headers: {
+          "cf-connecting-ip": "203.0.113.105",
+          "proxy-authorization": dummyHdr,
+          "x-api-key": secTok,
+        },
+      }),
+      sparseEnv,
+      ctx
+    );
+    assert.equal(rSec.status, 403);
+    await Promise.all(pending);
+    assert.equal(kv.store.get("ban:203.0.113.105"), "honeytoken_reuse");
+
+    const rPostCs = await worker.fetch(
+      new Request(`https://app.example.com/?k=${secTok}`, {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": "203.0.113.106",
+          "sec-fetch-site": "cross-site",
+          "sec-fetch-mode": "no-cors",
+          "sec-fetch-dest": "empty",
+          "content-type": "text/plain",
+        },
+      }),
+      sparseEnv,
+      ctx
+    );
+    assert.equal(rPostCs.status, 403);
+    await Promise.all(pending);
+    assert.equal(kv.store.get("ban:203.0.113.106"), undefined);
+
+    // 9. Swagger decoy emits OpenAPI 3.1.0 schema and default profile is sparse
+    const defActive = await getActiveDecoyPaths(secret, undefined, "app.example.com:8443");
+    const strippedActive = await getActiveDecoyPaths(secret, "sparse", "app.example.com");
+    assert.deepEqual([...defActive].sort(), [...strippedActive].sort());
+    const rSwg = await worker.fetch(
+      new Request("https://app.example.com/swagger-internal.json", {
+        headers: { "cf-connecting-ip": "203.0.113.107" },
+      }),
+      env,
+      ctx
+    );
+    assert.equal(rSwg.status, 200);
+    const swgDoc = await rSwg.json();
+    assert.equal(swgDoc.openapi, "3.1.0");
   });
 });

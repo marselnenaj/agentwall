@@ -381,7 +381,8 @@ if phase == "start":
     old_tok = kv.get("AGENTWALL_INTERNAL_TOKEN", "")
     old_lure = kv.get("AGENTWALL_LURE_PREFIX", "")
     new_tok = secrets.token_hex(32)
-    new_lure = f"/_ops/v2/s-{secrets.token_hex(4)}/"
+    lure_roots = ("/_ops/v2", "/_internal/api", "/_sys/v1", "/_edge/sync", "/_meta/v2")
+    new_lure = f"{secrets.choice(lure_roots)}/{secrets.token_hex(4)}/"
     updates["AGENTWALL_INTERNAL_TOKEN"] = new_tok
     if old_tok:
         updates["AGENTWALL_INTERNAL_TOKEN_PREVIOUS"] = old_tok

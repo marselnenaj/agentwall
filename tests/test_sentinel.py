@@ -105,6 +105,16 @@ class TestSentinelParsers(unittest.TestCase):
         procs = {f["process"] for f in findings}
         self.assertEqual(procs, {"artex", "chisel", "frpc"})
 
+    def test_run_sentinel_fails_closed_when_ss_errors(self) -> None:
+        import unittest.mock as _mock
+        from agentwall.alerts import AlertDispatcher
+        from agentwall.sentinel import run_sentinel
+
+        alerts = AlertDispatcher()
+        with _mock.patch("agentwall.sentinel._run_cmd", return_value=(127, "")):
+            rc = run_sentinel(alerts=alerts, check_service=False, emit_json=False)
+        self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

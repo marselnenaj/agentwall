@@ -51,6 +51,7 @@ class TestPythonASGIMiddleware(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 validate_loopback_base_url(bad)
         self.assertEqual(normalize_ip("::ffff:198.51.100.40"), "198.51.100.40")
+        self.assertEqual(normalize_ip("198.51.100.40:54321"), "198.51.100.40")
 
     async def test_asgi_allows_real_key_and_blocks_verified_honeytoken(self) -> None:
         app_calls = 0
@@ -190,6 +191,49 @@ class TestPythonASGIMiddleware(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(ban_ag)
         assert ban_ag is not None
         self.assertEqual(ban_ag["rule"], "agent_ua_burst")
+
+        # 6. Per-header token budget: dummy tokens in X-Auth-Token cannot mask Authorization
+        dummies = " ".join(f"ak_live_{i:032x}" for i in range(20)).encode("ascii")
+        sent_pad: list[dict[str, Any]] = []
+        await mw(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/items",
+                "query_string": b"",
+                "headers": [
+                    (b"x-auth-token", dummies),
+                    (b"authorization", f"Bearer {minted}".encode("ascii")),
+                ],
+                "client": ("198.51.100.224", 55557),
+            },
+            None,
+            lambda m: sent_pad.append(m) or asyncio.sleep(0),
+        )
+        self.assertEqual(sent_pad[0]["status"], 403)
+        self.assertTrue(mw.is_banned("198.51.100.224"))
+
+        # 7. Cross-site simple POST (sendBeacon) with URL token returns 403 WITHOUT banning victim
+        sent_post_cs: list[dict[str, Any]] = []
+        await mw(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/items",
+                "query_string": f"k={minted}".encode("ascii"),
+                "headers": [
+                    (b"sec-fetch-site", b"cross-site"),
+                    (b"sec-fetch-mode", b"no-cors"),
+                    (b"sec-fetch-dest", b"empty"),
+                    (b"content-type", b"text/plain"),
+                ],
+                "client": ("198.51.100.225", 55558),
+            },
+            None,
+            lambda m: sent_post_cs.append(m) or asyncio.sleep(0),
+        )
+        self.assertEqual(sent_post_cs[0]["status"], 403)
+        self.assertFalse(mw.is_banned("198.51.100.225"))
 
     def test_multi_stack_audit_cli_json_output(self) -> None:
         proc = subprocess.run(

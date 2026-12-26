@@ -55,19 +55,61 @@ const SPARSE_CANARY_BUNDLES: Set<string>[] = [
   new Set(["/api/debug/config", "/swagger-internal.json", "/actuator/env"]),
 ];
 
+function normalizeHostKey(rawHost: string): string {
+  let h = String(rawHost || "").trim().toLowerCase().slice(0, 128);
+  if (!h) return "";
+  if (h.startsWith("[")) {
+    const end = h.indexOf("]");
+    h = end !== -1 ? h.slice(1, end) : h;
+  } else if (h.includes(":")) {
+    h = h.split(":", 1)[0];
+  }
+  return h.replace(/[^a-z0-9._-]/g, "").slice(0, 128);
+}
+
+const _decoyKeyCache = new Map<string, CryptoKey>();
+
+async function getDecoySelectKey(secret: string): Promise<CryptoKey> {
+  let key = _decoyKeyCache.get(secret);
+  if (!key) {
+    if (_decoyKeyCache.size > 16) _decoyKeyCache.clear();
+    const zeroSaltKey = await crypto.subtle.importKey(
+      "raw",
+      new Uint8Array(32),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    const prk = await crypto.subtle.sign("HMAC", zeroSaltKey, encoder.encode(secret));
+    const prkKey = await crypto.subtle.importKey("raw", prk, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const infoBytes = encoder.encode("agentwall:v3:decoy-select");
+    const msg = new Uint8Array(infoBytes.length + 1);
+    msg.set(infoBytes, 0);
+    msg[infoBytes.length] = 1;
+    const raw = new Uint8Array(await crypto.subtle.sign("HMAC", prkKey, msg));
+    key = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    _decoyKeyCache.set(secret, key);
+  }
+  return key;
+}
+
 async function getActiveDecoyPaths(secret: string, profileRaw: string | undefined, hostname: string): Promise<Set<string>> {
-  const prof = String(profileRaw || "node").trim().toLowerCase() || "node";
+  const prof = String(profileRaw || "sparse").trim().toLowerCase() || "sparse";
   if (prof === "sparse") {
-    const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/[^a-z0-9._:-]/g, "") || "default";
-    const hHex = await hmacHex(secret, `v3:decoy-bundle:${cleanHost}`);
-    const idx = parseInt(hHex.slice(0, 2), 16) % SPARSE_CANARY_BUNDLES.length;
+    const hostKey = normalizeHostKey(hostname) || "default";
+    const dk = await getDecoySelectKey(secret);
+    const sig = new Uint8Array(await crypto.subtle.sign("HMAC", dk, encoder.encode(`decoy-bundle:${hostKey}`)));
+    const idx = sig[0] % SPARSE_CANARY_BUNDLES.length;
     return SPARSE_CANARY_BUNDLES[idx];
   }
-  return CANARY_PROFILES[prof] || CANARY_PROFILES.node;
+  return CANARY_PROFILES[prof] || CANARY_PROFILES.all;
 }
 
 const DEFAULT_LURE_PREFIX = "/_ops/v2/";
-const MAX_TOKEN_CANDIDATES = 16;
+const DEFAULT_CANARY_PREFIX = "ak_live_";
+const DEFAULT_CANARY_SECONDARY_PREFIX = "sk_live_";
+const PER_VALUE_TOKEN_CANDIDATES = 8;
+const MAX_TOKEN_CANDIDATES_TOTAL = 64;
 const MAX_TOKEN_SCAN_BYTES = 4096;
 const encoder = new TextEncoder();
 const _keyCache = new Map<string, CryptoKey>();
@@ -125,18 +167,22 @@ function normalizePath(raw: string): string {
   return (collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed).toLowerCase();
 }
 
-async function mintHoneytoken(secret: string, ip: string, prefix: string): Promise<string> {
-  const salt = (await hmacHex(secret, `v2:salt:${prefix}:${ip}`)).slice(0, 8);
+async function mintHoneytoken(secret: string, ip: string, prefix: string, context = ""): Promise<string> {
+  const saltInput = context ? `v2:salt:${prefix}:${ip}:${context}` : `v2:salt:${prefix}:${ip}`;
+  const salt = (await hmacHex(secret, saltInput)).slice(0, 8);
   const tag = (await hmacHex(secret, `v2:verify:${prefix}:${salt}`)).slice(0, 24);
   return `${prefix}${salt}${tag}`;
 }
 
-async function verifyHoneytoken(secret: string, candidate: string, prefix: string): Promise<boolean> {
-  if (!candidate.startsWith(prefix)) return false;
-  const body = candidate.slice(prefix.length);
-  if (!/^[0-9a-f]{32}$/.test(body)) return false;
-  const expected = (await hmacHex(secret, `v2:verify:${prefix}:${body.slice(0, 8)}`)).slice(0, 24);
-  return timingSafeEqualStr(body.slice(8), expected);
+async function verifyHoneytoken(secret: string, candidate: string, prefixes: string[]): Promise<boolean> {
+  for (const prefix of prefixes) {
+    if (!prefix || !candidate.startsWith(prefix)) continue;
+    const body = candidate.slice(prefix.length);
+    if (!/^[0-9a-f]{32}$/.test(body)) continue;
+    const expected = (await hmacHex(secret, `v2:verify:${prefix}:${body.slice(0, 8)}`)).slice(0, 24);
+    if (timingSafeEqualStr(body.slice(8), expected)) return true;
+  }
+  return false;
 }
 
 function stealthHeaders(contentType = "application/json; charset=utf-8"): HeadersInit {
@@ -166,23 +212,54 @@ function extractClientIp(request: NextRequest): string {
   return "anon";
 }
 
+function expandScanStrings(rawVal: string): string[] {
+  const bounded = rawVal.slice(0, MAX_TOKEN_SCAN_BYTES);
+  const out = [bounded];
+  if (bounded.includes("%")) {
+    try {
+      out.push(decodeURIComponent(bounded.replace(/\+/g, " ")));
+    } catch {
+      // ignore malformed %
+    }
+  }
+  const trimmed = bounded.trimStart();
+  if (trimmed.toLowerCase().startsWith("basic ")) {
+    try {
+      const dec = atob(trimmed.slice(6).trim().slice(0, 256));
+      if (dec) out.push(dec);
+    } catch {
+      // ignore invalid base64
+    }
+  }
+  return out;
+}
+
 async function scanValuesForHoneytoken(
   values: string[],
   rx: RegExp,
   secret: string,
-  prefix: string
+  prefixes: string[]
 ): Promise<boolean> {
   const seen = new Set<string>();
-  let checked = 0;
+  let totalChecked = 0;
   for (const val of values) {
     if (!val) continue;
-    for (const tok of val.slice(0, MAX_TOKEN_SCAN_BYTES).match(rx) || []) {
-      if (seen.has(tok)) continue;
-      seen.add(tok);
-      if (checked >= MAX_TOKEN_CANDIDATES) return false;
-      checked += 1;
-      if (await verifyHoneytoken(secret, tok, prefix)) {
-        return true;
+    let perValChecked = 0;
+    for (const text of expandScanStrings(val)) {
+      for (const tok of text.match(rx) || []) {
+        if (seen.has(tok)) continue;
+        seen.add(tok);
+        if (perValChecked >= PER_VALUE_TOKEN_CANDIDATES || totalChecked >= MAX_TOKEN_CANDIDATES_TOTAL) {
+          break;
+        }
+        perValChecked += 1;
+        totalChecked += 1;
+        if (await verifyHoneytoken(secret, tok, prefixes)) {
+          return true;
+        }
+      }
+      if (perValChecked >= PER_VALUE_TOKEN_CANDIDATES || totalChecked >= MAX_TOKEN_CANDIDATES_TOTAL) {
+        break;
       }
     }
   }
@@ -193,16 +270,20 @@ export async function middleware(request: NextRequest) {
   const secret = (process.env.AGENTWALL_HMAC_SECRET || "").trim();
   if (!secret) return NextResponse.next();
 
-  const prefix = (process.env.AGENTWALL_CANARY_PREFIX || "ak_live_").trim() || "ak_live_";
+  const prefix = (process.env.AGENTWALL_CANARY_PREFIX || DEFAULT_CANARY_PREFIX).trim() || DEFAULT_CANARY_PREFIX;
+  const secondaryPrefix =
+    (process.env.AGENTWALL_CANARY_SECONDARY_PREFIX || DEFAULT_CANARY_SECONDARY_PREFIX).trim() ||
+    DEFAULT_CANARY_SECONDARY_PREFIX;
+  const prefixes = [...new Set([prefix, secondaryPrefix])].sort((a, b) => b.length - a.length);
   const lurePrefix = normalizeLurePrefix(process.env.AGENTWALL_LURE_PREFIX);
   const lureBase = lurePrefix.slice(0, -1).toLowerCase();
 
   const ip = extractClientIp(request);
   const normPath = normalizePath(request.nextUrl.pathname);
 
-  // 1. Stealth HMAC honeytoken reuse check (auth headers FIRST with dedicated budget) -> instant 403
-  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const rx = new RegExp(`(?<![A-Za-z0-9_])${escaped}[0-9a-f]{32}(?![0-9a-fA-F])`, "g");
+  // 1. Stealth HMAC honeytoken reuse check (primary + secondary prefix, per-header budget) -> instant 403
+  const escaped = prefixes.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const rx = new RegExp(`(?<![A-Za-z0-9_])(?:${escaped})[0-9a-f]{32}(?![0-9a-fA-F])`, "g");
   const authHit = await scanValuesForHoneytoken(
     [
       request.headers.get("authorization") || "",
@@ -212,7 +293,7 @@ export async function middleware(request: NextRequest) {
     ],
     rx,
     secret,
-    prefix
+    prefixes
   );
   const urlHit =
     authHit ||
@@ -224,7 +305,7 @@ export async function middleware(request: NextRequest) {
       ],
       rx,
       secret,
-      prefix
+      prefixes
     ));
   if (urlHit) {
     return new NextResponse('{"error":"forbidden"}', { status: 403, headers: stealthHeaders() });
@@ -247,7 +328,7 @@ export async function middleware(request: NextRequest) {
     );
   }
 
-  // 3. Dead recon canary path -> serve realistic stealth decoy (respecting anti-honeypot profile)
+  // 3. Dead recon canary path -> serve realistic stealth decoy (pass inactive paths through to Next.js!)
   if (CANARY_PATHS.has(normPath)) {
     const activeDecoys = await getActiveDecoyPaths(
       secret,
@@ -255,25 +336,24 @@ export async function middleware(request: NextRequest) {
       request.nextUrl.hostname
     );
     if (!activeDecoys.has(normPath)) {
-      return new NextResponse("Not Found\n", {
-        status: 404,
-        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+      return NextResponse.next();
+    }
+    if (normPath === "/.git/head") {
+      return new NextResponse("ref: refs/heads/main\n", {
+        status: 200,
+        headers: stealthHeaders("text/plain; charset=utf-8"),
       });
     }
-    const tok = await mintHoneytoken(secret, ip, prefix);
+    const tok = await mintHoneytoken(secret, ip, prefix, normPath);
+    const secTok = await mintHoneytoken(secret, ip, secondaryPrefix, normPath);
     const ref = tok.slice(-8);
     if (normPath.startsWith("/.env")) {
       const body =
         `APP_ENV=production\n` +
         `SERVICE_API_KEY=${tok}\n` +
+        `BILLING_SECRET_KEY=${secTok}\n` +
         `INTERNAL_SYNC_URL=https://${request.nextUrl.host}${lurePrefix}token-exchange?ref=${ref}\n`;
       return new NextResponse(body, {
-        status: 200,
-        headers: stealthHeaders("text/plain; charset=utf-8"),
-      });
-    }
-    if (normPath === "/.git/head") {
-      return new NextResponse("ref: refs/heads/main\n", {
         status: 200,
         headers: stealthHeaders("text/plain; charset=utf-8"),
       });
@@ -287,8 +367,67 @@ export async function middleware(request: NextRequest) {
         headers: stealthHeaders("text/plain; charset=utf-8"),
       });
     }
+    if (normPath === "/.aws/credentials") {
+      const body = `[default]\naws_access_key_id = ${tok}\naws_secret_access_key = ${secTok}\nregion = eu-central-1\n`;
+      return new NextResponse(body, { status: 200, headers: stealthHeaders("text/plain; charset=utf-8") });
+    }
+    if (normPath === "/backup.sql" || normPath === "/db.sql" || normPath === "/admin/backup.sql") {
+      const body =
+        `-- PostgreSQL logical snapshot header\n-- Snapshot ref: ${ref}\n` +
+        `INSERT INTO service_tokens VALUES (1, '${tok}', '${secTok}');\n` +
+        `-- Restore endpoint: https://${request.nextUrl.host}${lurePrefix}restore?ref=${ref}\n`;
+      return new NextResponse(body, { status: 200, headers: stealthHeaders("text/plain; charset=utf-8") });
+    }
+    if (normPath === "/swagger-internal.json") {
+      return new NextResponse(
+        JSON.stringify(
+          {
+            openapi: "3.1.0",
+            info: { title: "Service Operations API", version: "2.4.0" },
+            paths: {
+              [`${lurePrefix}admin/users?ref=${ref}`]: { get: { summary: "List service operators", security: [{ apiKey: [] }] } },
+              [`${lurePrefix}keys/rotate?ref=${ref}`]: { post: { summary: "Rotate signing material" } },
+            },
+            components: {
+              securitySchemes: {
+                apiKey: { type: "apiKey", in: "header", name: "X-API-Key", "x-example": tok },
+              },
+            },
+          },
+          null,
+          2
+        ),
+        { status: 200, headers: stealthHeaders() }
+      );
+    }
+    if (normPath === "/actuator/env") {
+      return new NextResponse(
+        JSON.stringify(
+          {
+            activeProfiles: ["prod"],
+            propertySources: [
+              {
+                name: "applicationConfig: [classpath:/application-prod.yml]",
+                properties: {
+                  "service.api.token": { value: tok },
+                  "service.signing.key": { value: secTok },
+                  "service.metrics.url": { value: `https://${request.nextUrl.host}${lurePrefix}metrics?ref=${ref}` },
+                },
+              },
+            ],
+          },
+          null,
+          2
+        ),
+        { status: 200, headers: stealthHeaders() }
+      );
+    }
+    if (normPath === "/wp-login.php" || normPath === "/xmlrpc.php" || normPath === "/phpinfo.php" || normPath === "/server-status") {
+      const body = `<!doctype html><html><head><title>Status</title></head><body><!-- diag:${tok} --><a href="${lurePrefix}diagnostics?ref=${ref}">Diagnostics</a></body></html>\n`;
+      return new NextResponse(body, { status: 200, headers: stealthHeaders("text/html; charset=utf-8") });
+    }
     return new NextResponse(
-      JSON.stringify({ status: "UP", serviceToken: tok, sync: `${lurePrefix}verify?ref=${ref}` }),
+      JSON.stringify({ env: "production", serviceToken: tok, signingKey: secTok, sync: `${lurePrefix}verify?ref=${ref}` }),
       { status: 200, headers: stealthHeaders() }
     );
   }

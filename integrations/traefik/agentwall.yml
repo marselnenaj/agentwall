@@ -11,10 +11,15 @@
 #           X-Forwarded-For / X-Forwarded-Uri / X-Forwarded-Method from the real request,
 #        c) strip X-AgentWall-Token immediately afterward so the secret NEVER leaks to
 #           downstream application servers, logs, or APM traces.
-#   4. On direct origins (no Cloudflare), set AGENTWALL_CLIENT_IP_HEADER=auto in AgentWall
-#      so Traefik's trusted rightmost X-Forwarded-For is used, and NEVER forward CF-Connecting-IP.
-#   5. On zero-open-port Cloudflare Tunnel origins ONLY, attach `agentwall-cloudflare-chain@file`
-#      and set AGENTWALL_CLIENT_IP_HEADER=cf-connecting-ip.
+#   4. IMPORTANT (REQUIRED FOR TRAEFIK): Both header middlewares below strip X-AgentWall-Client-IP
+#      so clients cannot spoof it. You MUST configure AgentWall's AGENTWALL_CLIENT_IP_HEADER to match:
+#        - Direct origins (no Cloudflare): set AGENTWALL_CLIENT_IP_HEADER=auto so AgentWall reads
+#          Traefik's trusted rightmost X-Forwarded-For, and NEVER forward CF-Connecting-IP.
+#        - Zero-open-port Cloudflare Tunnel origins ONLY: attach `agentwall-cloudflare-chain@file`
+#          and set AGENTWALL_CLIENT_IP_HEADER=cf-connecting-ip.
+#      (Leaving AGENTWALL_CLIENT_IP_HEADER=x-agentwall-client-ip with Traefik will fall back to
+#      loopback 127.0.0.1 and log a warning!)
+#   5. Scope `agentwall-canaries` with explicit `Host(...)` rules matching your production domains.
 #   6. Note: Traefik `forwardAuth` is fail-closed if the AgentWall daemon is down.
 #      Keep AgentWall running under systemd Restart=always or Docker restart: unless-stopped.
 
@@ -54,7 +59,9 @@ http:
           - "Origin"
           - "X-Api-Version"
           - "Sec-Fetch-Site"
+          - "Sec-Fetch-Mode"
           - "Sec-Fetch-Dest"
+          - "Content-Type"
 
     # Step 2b (Cloudflare Tunnel ONLY): ForwardAuth forwarding CF-Connecting-IP safely
     agentwall-check-cf:
@@ -74,7 +81,9 @@ http:
           - "Origin"
           - "X-Api-Version"
           - "Sec-Fetch-Site"
+          - "Sec-Fetch-Mode"
           - "Sec-Fetch-Dest"
+          - "Content-Type"
 
     # Step 3: Strip X-AgentWall-Token BEFORE forwarding authorized traffic to your backend app
     agentwall-strip-token:
@@ -109,9 +118,9 @@ http:
   routers:
     agentwall-canaries:
       priority: 1000
-      # Case-insensitive regex matching for dead recon paths & custom lure prefix
+      # Replace `app.example.com` with your production Host(...) list (GET/HEAD only).
       rule: >-
-        PathRegexp(`(?i)^/(?:\.env(?:\.local|\.production)?|\.git/(?:config|head)|\.aws/credentials|actuator/(?:env|heapdump)|api/debug/config|admin/backup\.sql|backup\.sql|db\.sql|swagger-internal\.json|wp-login\.php|xmlrpc\.php|phpinfo\.php|server-status|_ops/v2(?:/.*)?)$`)
+        Host(`app.example.com`) && (Method(`GET`) || Method(`HEAD`)) && PathRegexp(`(?i)^/(?:\.env(?:\.local|\.production)?|\.git/(?:config|head)|\.aws/credentials|actuator/(?:env|heapdump)|api/debug/config|admin/backup\.sql|backup\.sql|db\.sql|swagger-internal\.json|wp-login\.php|xmlrpc\.php|phpinfo\.php|server-status|_ops/v2(?:/.*)?)$`)
       middlewares:
         # Switch to agentwall-cf-headers when behind a zero-open-port Cloudflare Tunnel
         - agentwall-direct-headers

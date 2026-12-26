@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import collections
 import ctypes
 import dataclasses
@@ -18,11 +19,13 @@ import ipaddress
 import json
 import logging
 import os
+import posixpath
 import queue
 import re
 import secrets
 import signal
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -80,13 +83,14 @@ __all__ = [
 
 LOG = logging.getLogger("agentwall.daemon")
 
-POLICY_VERSION = "2026.12.1"
+POLICY_VERSION = "2026.12.2"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8899
 MAX_CONNECTIONS = 256          # Dedicated capacity for /internal/* and /health
 MAX_TRAP_CONNECTIONS = 64      # Isolated pool so /trap/* can NEVER starve /internal/check
 MAX_TARPIT_SLOTS = 48
+MAX_TARPIT_PER_IP = 4          # Per-IP tarpit cap prevents a single IP exhausting the pool
 DEFAULT_TARPIT_DURATION_SEC = 5.0
 DEFAULT_TARPIT_CHUNKS = 10
 
@@ -107,8 +111,10 @@ SLOW_ENTROPY_THRESHOLD = 40
 AUTH_BURST_THRESHOLD = 25
 EXPLOIT_HIT_POINTS = 5
 EXPLOIT_BAN_POINTS = 10
+SLOW_EXPLOIT_THRESHOLD = 3
 SUBNET_RECON_THRESHOLD = 40
 SUBNET_MIN_DISTINCT_IPS = 4
+SUBNET_PEER_MIN_PATHS = 3
 MULTI_STAGE_ENUM_THRESHOLD = 5
 MULTI_STAGE_AUTH_THRESHOLD = 3
 CANARY_PROBE_BAN_THRESHOLD = 4
@@ -124,14 +130,17 @@ MAX_TRACKED_SUBNETS = 5000
 MAX_ACTIVE_BANS = 50000
 MAX_ISSUED_CANARIES = 50000
 MAX_TOKEN_CANDIDATES = 16
+MAX_TOKEN_CANDIDATES_PER_VALUE = 8
+MAX_TOKEN_CANDIDATES_TOTAL = 64
 MAX_TOKEN_SCAN_BYTES = 4096
 MAX_AUDIT_LOG_BYTES = 20 * 1024 * 1024  # 20 MiB per rotated audit segment
+MAX_AUDIT_ROTATED_FILES = 5
 MAX_ALERT_QUEUE = 256
 ALERT_WORKERS = 2
 
 DEFAULT_CANARY_PREFIX = "ak_live_"
 DEFAULT_CANARY_SECONDARY_PREFIX = "sk_live_"
-DEFAULT_CANARY_PROFILE = "all"
+DEFAULT_CANARY_PROFILE = "sparse"
 DEFAULT_LURE_PREFIX = "/_ops/v2/"
 TOKEN_SALT_HEX_LEN = 8
 TOKEN_TAG_HEX_LEN = 24
@@ -216,7 +225,6 @@ EXPLOIT_PATTERNS: tuple[str, ...] = (
     "/etc/shadow",
     "/proc/self/environ",
     "/proc/self/cmdline",
-    "win.ini",
     "169.254.169.254",
     "metadata.google.internal",
     "100.100.100.200",  # Alibaba Cloud IMDS  # leak-guard:allow
@@ -228,10 +236,34 @@ EXPLOIT_PATTERNS: tuple[str, ...] = (
     "$(whoami)",
     "`whoami`",
     "waitfor delay",
-    "pg_sleep(",
-    "extractvalue(",
-    "benchmark(",
-    "sleep(",
+)
+
+# Word-bounded exploit regexes (defeats false positives like "edwin.initial" or "/docs?q=sleep(x)")
+_BOUNDED_EXPLOIT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("win.ini", re.compile(r"\bwin\.ini\b")),
+    ("pg_sleep(", re.compile(r"\bpg_sleep\s*\(")),
+    ("extractvalue(", re.compile(r"\bextractvalue\s*\(")),
+    ("benchmark(", re.compile(r"\bbenchmark\s*\(")),
+    ("sleep(", re.compile(r"\bsleep\s*\(\s*\d")),
+)
+
+# Unambiguous exploit signals that always fail closed (403 blocked_only) even before ban threshold
+_HIGH_CONFIDENCE_EXPLOIT_PREFIXES: tuple[str, ...] = (
+    "method:TRACE",
+    "method:CONNECT",
+    "method:DEBUG",
+    "pattern:${jndi:",
+    "pattern:${env:",
+    "pattern:/etc/shadow",
+    "pattern:/proc/self/environ",
+    "pattern:/proc/self/cmdline",
+    "pattern:file:///etc/",
+    "pattern:<!entity",
+    "pattern:$(whoami)",
+    "pattern:`whoami`",
+    "pattern:union select",
+    "pattern:union all select",
+    "hdr:",
 )
 
 # High-confidence injection markers checked inside bounded request headers (Log4Shell, SSTI, SSRF, XXE).
@@ -248,9 +280,9 @@ HEADER_EXPLOIT_PATTERNS: tuple[str, ...] = (
     "$(whoami)",
 )
 
+# Referer intentionally excluded: same-origin security docs/blog URLs otherwise self-ban readers
 HEADER_EXPLOIT_FIELDS: tuple[str, ...] = (
     "user-agent",
-    "referer",
     "origin",
     "x-api-version",
     "x-forwarded-for",
@@ -280,7 +312,7 @@ OFFENSIVE_AGENT_UA_TOKENS: tuple[str, ...] = (
     "masscan",
     "zgrab",
     "jaeles",
-    "hydra",
+    "thc-hydra",
     "nessus",
     "openvas",
     "havij",
@@ -288,7 +320,42 @@ OFFENSIVE_AGENT_UA_TOKENS: tuple[str, ...] = (
     "xsstrike",
 )
 
+# Word-bounded Hydra check so legitimate clients like Ory-Hydra/2.2.0 or dehydrated/0.7.1 never match
+_HYDRA_UA_RE = re.compile(r"(?:^|[\s;(])hydra(?:/|\s|$)")
+
+_NON_BROWSER_UA_TOKENS: tuple[str, ...] = (
+    "curl/",
+    "wget/",
+    "python-requests",
+    "python-urllib",
+    "python/",
+    "go-http-client",
+    "httpx",
+    "aiohttp",
+    "libwww-perl",
+    "scrapy",
+    "okhttp",
+    "axios/",
+    "undici",
+    "node-fetch",
+    "java/",
+    "ruby",
+    "php/",
+)
+
+_CORS_SIMPLE_CONTENT_TYPES: frozenset[str] = frozenset(
+    {"", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data"}
+)
+_CORS_POST_DESTS: frozenset[str] = frozenset({"", "empty", "document", "iframe", "frame"})
+_BENIGN_FANOUT_PATHS: frozenset[str] = frozenset(
+    {"/favicon.ico", "/robots.txt", "/apple-touch-icon.png", "/manifest.json", "/sitemap.xml"}
+)
+_HIGH_PRIORITY_BAN_RULES: frozenset[str] = frozenset(
+    {"honeytoken_reuse", "honeytoken_origin", "canary_lure_followed"}
+)
+
 ERROR_ENTROPY_STATUSES: frozenset[int] = frozenset({400, 401, 403, 404, 405})
+NON_AUTH_ERROR_STATUSES: frozenset[int] = frozenset({400, 404, 405})
 AUTH_BURST_STATUSES: frozenset[int] = frozenset({401, 403})
 
 PROTECTED_NETWORKS = (
@@ -301,7 +368,7 @@ PROTECTED_NETWORKS = (
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("169.254.0.0/16"),
     CGNAT_NET,           # 100.64.0.0/10 (Tailscale & CGNAT)
-    TAILSCALE_ULA_NET,   # fd7a:115c:a1e0::/48 (Tailscale IPv6)
+    ipaddress.ip_network("fc00::/7"),  # IPv6 ULA (incl. Tailscale fd7a:115c:a1e0::/48)
     ipaddress.ip_network("fe80::/10"),
 )
 
@@ -344,14 +411,14 @@ def normalize_ip(raw: str | None) -> str | None:
 
 
 def subnet_key_for_ip(ip_str: str) -> str | None:
-    """Return /24 (IPv4) or /48 (IPv6) aggregation subnet key for distributed recon tracking."""
+    """Return /24 (IPv4) or /64 (IPv6) aggregation subnet key for distributed recon tracking."""
     canon = normalize_ip(ip_str)
     if not canon:
         return None
     ip = ipaddress.ip_address(canon)
     if isinstance(ip, ipaddress.IPv4Address):
         return str(ipaddress.ip_network(f"{canon}/24", strict=False))
-    return str(ipaddress.ip_network(f"{canon}/48", strict=False))
+    return str(ipaddress.ip_network(f"{canon}/64", strict=False))
 
 
 def is_protected_ip(
@@ -394,7 +461,10 @@ def parse_extra_paths(raw: str | None) -> frozenset[str]:
     for part in raw.split(","):
         p = part.strip()
         if p and p.startswith("/"):
-            out.add(p.split("?", 1)[0].lower())
+            clean = re.sub(r"/{2,}", "/", p.split("?", 1)[0])
+            if len(clean) > 1:
+                clean = clean.rstrip("/") or "/"
+            out.add(clean.lower())
     return frozenset(out)
 
 
@@ -412,28 +482,50 @@ def normalize_lure_prefix(raw: str | None) -> str:
     return val
 
 
-def detect_agent_ua_signals(headers: dict[str, str] | None) -> tuple[list[str], bool]:
+def detect_agent_ua_signals(
+    headers: dict[str, str] | None,
+    *,
+    headers_multi: dict[str, list[str]] | None = None,
+) -> tuple[list[str], bool]:
     """Detect unambiguous offensive autonomous agent / scanner User-Agent fingerprints.
 
-    Returns (signal_ids, is_exclusive_agent_ua). Never flags normal browsers, curl,
-    standard HTTP SDKs, or legitimate crawlers.
+    Scans ALL duplicate User-Agent header values (prevents duplicate-header masking).
+    Never flags normal browsers, curl, standard HTTP SDKs, Ory-Hydra, dehydrated, or search crawlers.
     """
-    if not headers:
+    ua_values: list[str] = []
+    if headers_multi and "user-agent" in headers_multi:
+        ua_values = [str(v) for v in headers_multi["user-agent"][:8] if v]
+    elif headers:
+        v = headers.get("user-agent") or headers.get("User-Agent")
+        if v:
+            ua_values = [str(v)]
+    if not ua_values:
         return [], False
-    ua_raw = str(headers.get("user-agent") or "")[:256].strip().lower()
-    if not ua_raw:
-        return [], False
+
     signals: list[str] = []
+    seen: set[str] = set()
     exclusive = False
-    for pref in EXCLUSIVE_AGENT_UA_PREFIXES:
-        if ua_raw.startswith(pref):
-            exclusive = True
-            break
-    for tok in OFFENSIVE_AGENT_UA_TOKENS:
-        if tok in ua_raw:
-            signals.append(f"ua:{tok}")
-            if len(signals) >= 3:
-                break
+    for raw in ua_values:
+        ua_raw = raw[:256].strip().lower()
+        if not ua_raw:
+            continue
+        if not exclusive:
+            for pref in EXCLUSIVE_AGENT_UA_PREFIXES:
+                if ua_raw.startswith(pref):
+                    exclusive = True
+                    break
+        for tok in OFFENSIVE_AGENT_UA_TOKENS:
+            if tok in ua_raw:
+                sig = f"ua:{tok}"
+                if sig not in seen:
+                    seen.add(sig)
+                    signals.append(sig)
+                    if len(signals) >= 3:
+                        return signals, exclusive
+        if len(signals) < 3 and "ua:thc-hydra" not in seen and "ua:hydra" not in seen:
+            if _HYDRA_UA_RE.search(ua_raw):
+                seen.add("ua:hydra")
+                signals.append("ua:hydra")
     return signals, exclusive
 
 
@@ -442,6 +534,7 @@ def detect_exploit_signals(
     raw_target: str,
     headers: dict[str, str] | None = None,
     *,
+    headers_multi: dict[str, list[str]] | None = None,
     allow_webdav: bool = False,
 ) -> list[str]:
     """Return list of exploit / suspicious method / header-injection signal names."""
@@ -451,7 +544,7 @@ def detect_exploit_signals(
     if m in suspicious:
         signals.append(f"method:{m}")
 
-    raw_lower = (raw_target or "")[:1024].lower()
+    raw_lower = (raw_target or "")[:2048].lower()
     decoded_lower = urllib.parse.unquote_plus(raw_lower)
     double_decoded = urllib.parse.unquote_plus(decoded_lower)
     candidates = (raw_lower, decoded_lower, double_decoded)
@@ -459,18 +552,25 @@ def detect_exploit_signals(
     for pattern in EXPLOIT_PATTERNS:
         if any(pattern in c for c in candidates):
             signals.append(f"pattern:{pattern}")
+    for pat_name, pat_re in _BOUNDED_EXPLOIT_PATTERNS:
+        if any(pat_re.search(c) for c in candidates):
+            signals.append(f"pattern:{pat_name}")
 
-    if headers:
+    if headers or headers_multi:
         seen_hdr_pats: set[str] = set()
+        low_hdrs = {k.lower(): str(v) for k, v in (headers or {}).items()} if headers else {}
         for field in HEADER_EXPLOIT_FIELDS:
-            val = headers.get(field)
-            if not val:
-                continue
-            low = str(val)[:512].lower()
-            for pat in HEADER_EXPLOIT_PATTERNS:
-                if pat not in seen_hdr_pats and pat in low:
-                    seen_hdr_pats.add(pat)
-                    signals.append(f"hdr:{field}:{pat}")
+            vals: list[str] = []
+            if headers_multi and field in headers_multi:
+                vals = [str(v) for v in headers_multi[field][:8] if v]
+            elif low_hdrs.get(field):
+                vals = [low_hdrs[field]]
+            for val in vals:
+                low = val[:1024].lower()
+                for pat in HEADER_EXPLOIT_PATTERNS:
+                    if pat not in seen_hdr_pats and pat in low:
+                        seen_hdr_pats.add(pat)
+                        signals.append(f"hdr:{field}:{pat}")
 
     return signals
 
@@ -497,15 +597,40 @@ def normalize_error_path(raw_target: str) -> str:
     return path[:256]
 
 
-def _is_cross_site_get_or_head(method: str, headers: dict[str, str] | None) -> bool:
-    """Detect browser-triggered cross-site GET/HEAD requests (<img>, <iframe>, fetch(no-cors),
-    sendBeacon, cross-site links) that must never weaponize IP bans against innocent visitors."""
-    if method.upper() not in {"GET", "HEAD"}:
+def _is_cross_site_get_or_head(
+    method: str,
+    headers: dict[str, str] | None,
+    *,
+    ua_signals: list[str] | None = None,
+) -> bool:
+    """Detect browser-triggered cross-site CORS-simple requests (GET/HEAD and CORS-simple POST)
+    requiring browser Fetch Metadata and a non-CLI User-Agent."""
+    if ua_signals:
+        return False
+    m = (method or "GET").upper()
+    if m not in {"GET", "HEAD", "POST"}:
         return False
     if not headers:
         return False
     site = (headers.get("sec-fetch-site") or "").strip().lower()
-    return site == "cross-site"
+    if site != "cross-site":
+        return False
+    ua_low = (headers.get("user-agent") or "").strip().lower()
+    if any(tok in ua_low for tok in _NON_BROWSER_UA_TOKENS):
+        return False
+    dest = (headers.get("sec-fetch-dest") or "").strip().lower()
+    mode = (headers.get("sec-fetch-mode") or "").strip().lower()
+    # Browsers supporting Fetch Metadata always emit Sec-Fetch-Dest/Sec-Fetch-Mode alongside Sec-Fetch-Site
+    if not dest and not mode:
+        return False
+    if m == "POST":
+        # Browser CORS-simple POST (sendBeacon / fetch no-cors / <form>) never uses image/script dest or JSON CT
+        if dest not in _CORS_POST_DESTS:
+            return False
+        ct = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if ct and ct not in _CORS_SIMPLE_CONTENT_TYPES:
+            return False
+    return True
 
 
 @dataclasses.dataclass
@@ -543,6 +668,7 @@ class AgentWallConfig:
     slow_entropy_threshold: int = SLOW_ENTROPY_THRESHOLD
     auth_burst_threshold: int = AUTH_BURST_THRESHOLD
     exploit_ban_points: int = EXPLOIT_BAN_POINTS
+    slow_exploit_threshold: int = SLOW_EXPLOIT_THRESHOLD
     subnet_recon_threshold: int = SUBNET_RECON_THRESHOLD
     subnet_min_distinct_ips: int = SUBNET_MIN_DISTINCT_IPS
     multi_stage_enum_threshold: int = MULTI_STAGE_ENUM_THRESHOLD
@@ -647,16 +773,39 @@ def _load_or_create_hmac_secret(db_path: str, env_secret: str | None) -> bytes:
     if db_path == ":memory:":
         return secrets.token_bytes(32)
     key_path = Path(db_path).parent / "hmac.key"
-    if key_path.exists() and not key_path.is_symlink():
-        data = key_path.read_bytes().strip()
-        if len(data) >= 16:
-            return data
+    if key_path.exists():
+        try:
+            rfd = os.open(key_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                st = os.fstat(rfd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("hmac.key is not a regular file")
+                with os.fdopen(rfd, "rb") as rfh:
+                    data = rfh.read(4096).strip()
+            except Exception:
+                try:
+                    os.close(rfd)
+                except OSError:
+                    pass
+                raise
+            if len(data) >= 16:
+                return data
+        except OSError as exc:
+            LOG.warning("Ignoring unreadable/untrusted hmac.key (%s); generating new key", exc)
     key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     secret = secrets.token_hex(32).encode("ascii")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(key_path, flags, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(secret)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(secret)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     return secret
 
 
@@ -665,15 +814,22 @@ class HashChainedAuditLog:
 
     GENESIS_HASH = "0" * 64
 
-    def __init__(self, path: str | Path, max_bytes: int = MAX_AUDIT_LOG_BYTES) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        max_bytes: int = MAX_AUDIT_LOG_BYTES,
+        max_rotated: int = MAX_AUDIT_ROTATED_FILES,
+    ) -> None:
         self.path = Path(path)
         self.max_bytes = max(4096, int(max_bytes))
+        self.max_rotated = max(1, int(max_rotated))
         self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._last_hash = self._recover_last_hash()
 
     def _recover_last_hash(self) -> str:
-        """O(1) tail seek from EOF to recover the last hash without reading the full file."""
+        """O(1) tail seek from EOF to recover the last hash without reading the full file.
+        Quarantines corrupted non-empty files instead of silently resetting mid-file."""
         if not self.path.exists() or self.path.is_symlink():
             return self.GENESIS_HASH
         try:
@@ -694,8 +850,15 @@ class HashChainedAuditLog:
             h = rec.get("sha256")
             if isinstance(h, str) and len(h) == 64:
                 return h
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            LOG.error("Audit log tail corrupted (%s); quarantining %s", exc, self.path)
+        else:
+            LOG.error("Audit log tail missing valid sha256; quarantining %s", self.path)
+        try:
+            quarantined = self.path.with_name(f"{self.path.name}.corrupt.{int(time.time())}")
+            os.replace(self.path, quarantined)
+        except OSError as exc:
+            LOG.error("Failed to quarantine corrupted audit log: %s", exc)
         return self.GENESIS_HASH
 
     def _rotate_if_needed_locked(self) -> None:
@@ -703,6 +866,12 @@ class HashChainedAuditLog:
             return
         try:
             if self.path.stat().st_size >= self.max_bytes:
+                # Shift multi-segment archive (.4 -> .5, ..., .1 -> .2) so ban storms keep history
+                for idx in range(self.max_rotated - 1, 0, -1):
+                    src = self.path.with_name(f"{self.path.name}.{idx}")
+                    dst = self.path.with_name(f"{self.path.name}.{idx + 1}")
+                    if src.exists() and not src.is_symlink():
+                        os.replace(src, dst)
                 rotated = self.path.with_name(f"{self.path.name}.1")
                 os.replace(self.path, rotated)
                 # Keep chain continuity into new segment via GENESIS_HASH + prev_segment_sha256
@@ -741,8 +910,16 @@ class HashChainedAuditLog:
             return self._append_locked(event)
 
     @classmethod
-    def verify_file(cls, path: str | Path, max_bytes: int = 50 * 1024 * 1024) -> tuple[bool, int]:
-        """Verify entire hash chain of an audit log file safely (refuses symlinks & huge files)."""
+    def verify_file(
+        cls,
+        path: str | Path,
+        max_bytes: int = 50 * 1024 * 1024,
+        *,
+        verify_rotated_chain: bool = False,
+    ) -> tuple[bool, int]:
+        """Verify entire hash chain of an audit log file safely (refuses symlinks & huge files).
+        When verify_rotated_chain=True, also validates cross-segment `prev_segment_sha256` continuity
+        against the adjacent `.1` rotated file if present."""
         p = Path(path)
         if p.is_symlink():
             return False, 0
@@ -758,6 +935,7 @@ class HashChainedAuditLog:
 
         expected_prev = cls.GENESIS_HASH
         count = 0
+        first_rec: dict[str, Any] | None = None
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             for raw in fh:
                 line = raw.strip()
@@ -767,6 +945,8 @@ class HashChainedAuditLog:
                     rec = json.loads(line)
                 except ValueError:
                     return False, count
+                if first_rec is None:
+                    first_rec = dict(rec)
                 if rec.get("prev_sha256") != expected_prev:
                     return False, count
                 claimed = rec.pop("sha256", None)
@@ -776,6 +956,26 @@ class HashChainedAuditLog:
                     return False, count
                 expected_prev = claimed
                 count += 1
+
+        if verify_rotated_chain and first_rec and first_rec.get("event") == "log_rotated":
+            claimed_prev_seg = first_rec.get("prev_segment_sha256")
+            prev_file = p.with_name(f"{p.name}.1")
+            if prev_file.exists() and not prev_file.is_symlink():
+                prev_ok, _ = cls.verify_file(prev_file, max_bytes=max_bytes, verify_rotated_chain=False)
+                if not prev_ok:
+                    return False, count
+                try:
+                    pfd = os.open(prev_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(pfd, "rb") as pfh:
+                        pfh.seek(0, os.SEEK_END)
+                        psize = pfh.tell()
+                        pfh.seek(max(0, psize - 16384), os.SEEK_SET)
+                        plines = [ln for ln in pfh.read(16384).decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                    last_prev_hash = json.loads(plines[-1]).get("sha256", "") if plines else ""
+                except (OSError, ValueError):
+                    return False, count
+                if not isinstance(claimed_prev_seg, str) or not hmac.compare_digest(claimed_prev_seg, last_prev_hash):
+                    return False, count
         return True, count
 
 
@@ -783,6 +983,7 @@ class _IPWindowState:
     __slots__ = (
         "error_paths",
         "slow_error_paths",
+        "slow_non_auth_error_paths",
         "auth_hits",
         "slow_auth_hits",
         "exploit_hits",
@@ -796,6 +997,7 @@ class _IPWindowState:
     def __init__(self) -> None:
         self.error_paths: dict[str, float] = {}
         self.slow_error_paths: dict[str, float] = {}
+        self.slow_non_auth_error_paths: dict[str, float] = {}
         self.auth_hits: collections.deque[float] = collections.deque(maxlen=256)
         self.slow_auth_hits: collections.deque[float] = collections.deque(maxlen=256)
         self.exploit_hits: collections.deque[tuple[float, int]] = collections.deque(maxlen=64)
@@ -812,6 +1014,8 @@ class _IPWindowState:
             self.error_paths = {p: t for p, t in self.error_paths.items() if t >= cutoff}
         if self.slow_error_paths:
             self.slow_error_paths = {p: t for p, t in self.slow_error_paths.items() if t >= slow_cutoff}
+        if self.slow_non_auth_error_paths:
+            self.slow_non_auth_error_paths = {p: t for p, t in self.slow_non_auth_error_paths.items() if t >= slow_cutoff}
         while self.auth_hits and self.auth_hits[0] < cutoff:
             self.auth_hits.popleft()
         while self.slow_auth_hits and self.slow_auth_hits[0] < slow_cutoff:
@@ -827,7 +1031,14 @@ class _IPWindowState:
         if self.recon_hosts:
             self.recon_hosts = {h: t for h, t in self.recon_hosts.items() if t >= slow_cutoff}
 
-    def record_error_path(self, norm_path: str, now: float, max_entries: int = MAX_ERROR_PATHS_PER_IP) -> None:
+    def record_error_path(
+        self,
+        norm_path: str,
+        now: float,
+        max_entries: int = MAX_ERROR_PATHS_PER_IP,
+        *,
+        is_auth_status: bool = False,
+    ) -> None:
         self.error_paths[norm_path] = now
         if len(self.error_paths) > max_entries:
             oldest = min(self.error_paths, key=self.error_paths.__getitem__)
@@ -836,6 +1047,11 @@ class _IPWindowState:
         if len(self.slow_error_paths) > max_entries:
             oldest_s = min(self.slow_error_paths, key=self.slow_error_paths.__getitem__)
             self.slow_error_paths.pop(oldest_s, None)
+        if not is_auth_status:
+            self.slow_non_auth_error_paths[norm_path] = now
+            if len(self.slow_non_auth_error_paths) > max_entries:
+                oldest_na = min(self.slow_non_auth_error_paths, key=self.slow_non_auth_error_paths.__getitem__)
+                self.slow_non_auth_error_paths.pop(oldest_na, None)
 
     def record_canary_probe(self, clean_path: str, now: float, max_entries: int = 64) -> None:
         self.canary_probes[clean_path] = now
@@ -922,9 +1138,11 @@ class AgentWallEngine:
 
         self._windows: collections.OrderedDict[str, _IPWindowState] = collections.OrderedDict()
         self._subnets: collections.OrderedDict[str, _SubnetWindowState] = collections.OrderedDict()
-        self._active_bans: dict[str, dict[str, Any]] = {}
+        self._active_bans: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._recent_canaries: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._issuance_write_count = 0
+        self._ban_write_count = 0
+        self._last_cf_prune = 0.0
         self._db = self._init_db(config.db_path)
         self._reload_active_bans()
 
@@ -999,18 +1217,21 @@ class AgentWallEngine:
             "FROM bans WHERE expires_at > ? ORDER BY expires_at DESC LIMIT ?",
             (ts, MAX_ACTIVE_BANS),
         ).fetchall()
-        self._active_bans = {
-            r["ip"]: {
-                "ip": r["ip"],
-                "rule": r["rule"],
-                "reason": r["reason"],
-                "created_at": r["created_at"],
-                "expires_at": r["expires_at"],
-                "hits": r["hits"],
-                "meta": json.loads(r["meta_json"] or "{}"),
-            }
+        self._active_bans = collections.OrderedDict(
+            (
+                r["ip"],
+                {
+                    "ip": r["ip"],
+                    "rule": r["rule"],
+                    "reason": r["reason"],
+                    "created_at": r["created_at"],
+                    "expires_at": r["expires_at"],
+                    "hits": r["hits"],
+                    "meta": json.loads(r["meta_json"] or "{}"),
+                },
+            )
             for r in rows
-        }
+        )
 
     def close(self) -> None:
         self._closed = True
@@ -1029,10 +1250,15 @@ class AgentWallEngine:
     def _normalize_match_path(self, path: str) -> str:
         raw = path.split("?", 1)[0]
         decoded = urllib.parse.unquote(urllib.parse.unquote(raw))
-        collapsed = re.sub(r"/{2,}", "/", decoded).strip()
-        if len(collapsed) > 1 and collapsed.endswith("/"):
-            collapsed = collapsed.rstrip("/")
-        return collapsed.lower()
+        collapsed = re.sub(r"/{2,}", "/", decoded).strip() or "/"
+        if not collapsed.startswith("/"):
+            collapsed = "/" + collapsed
+        normed = posixpath.normpath(collapsed)
+        if not normed.startswith("/"):
+            normed = "/" + normed
+        if len(normed) > 1 and normed.endswith("/"):
+            normed = normed.rstrip("/") or "/"
+        return normed.lower()
 
     def is_lure_path(self, path: str) -> bool:
         clean = self._normalize_match_path(path)
@@ -1091,14 +1317,15 @@ class AgentWallEngine:
             hashlib.sha256,
         ).hexdigest()[:TOKEN_TAG_HEX_LEN]
 
-    def mint_canary_token(self, ip: str, prefix: str | None = None) -> str:
+    def mint_canary_token(self, ip: str, prefix: str | None = None, *, context: str = "") -> str:
         chosen = prefix or self.config.canary_prefix
         if chosen not in self.canary_prefixes:
             raise ValueError(f"Unsupported canary prefix: {chosen!r}")
         canon = normalize_ip(ip) or "unknown"
+        salt_msg = f"v3:salt:{chosen}:{canon}:{context}" if context else f"v3:salt:{chosen}:{canon}"
         salt = hmac.new(
             self._k_canary_salt,
-            f"v3:salt:{chosen}:{canon}".encode("utf-8"),
+            salt_msg.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()[:TOKEN_SALT_HEX_LEN]
         tag = self._compute_token_tag(chosen, salt)
@@ -1124,24 +1351,47 @@ class AgentWallEngine:
             matched = bool(matched | hmac.compare_digest(tag, expected))
         return matched
 
-    def find_verified_canary_tokens(self, *values: str | None) -> list[str]:
-        """Scan bounded untrusted strings (capped at MAX_TOKEN_CANDIDATES distinct checks)."""
+    def find_verified_canary_tokens(
+        self,
+        *values: str | None,
+        per_value_budget: int = MAX_TOKEN_CANDIDATES_PER_VALUE,
+        max_total: int = MAX_TOKEN_CANDIDATES_TOTAL,
+    ) -> list[str]:
+        """Scan bounded input values with per-value candidate limits, URL decoding,
+        and HTTP Basic-Auth payload decoding."""
         found: list[str] = []
         seen: set[str] = set()
-        checked = 0
+        total_checked = 0
         for val in values:
             if not val:
                 continue
             bounded = val[:MAX_TOKEN_SCAN_BYTES]
-            for cand in self._token_candidate_re.findall(bounded):
-                if cand in seen:
-                    continue
-                seen.add(cand)
-                if checked >= MAX_TOKEN_CANDIDATES:
-                    return found
-                checked += 1
-                if self.verify_canary_token(cand):
-                    found.append(cand)
+            expanded = [bounded]
+            if "%" in bounded:
+                expanded.append(urllib.parse.unquote_plus(bounded))
+            low = bounded.lstrip().lower()
+            if low.startswith("basic "):
+                b64_part = bounded.lstrip()[6:].strip()[:256]
+                try:
+                    dec_basic = base64.b64decode(b64_part, validate=False).decode("utf-8", errors="ignore")
+                    if dec_basic:
+                        expanded.append(dec_basic)
+                except Exception:
+                    pass
+            per_val_checked = 0
+            for text in expanded:
+                for cand in self._token_candidate_re.findall(text):
+                    if cand in seen:
+                        continue
+                    seen.add(cand)
+                    if per_val_checked >= per_value_budget or total_checked >= max_total:
+                        break
+                    per_val_checked += 1
+                    total_checked += 1
+                    if self.verify_canary_token(cand):
+                        found.append(cand)
+                if per_val_checked >= per_value_budget or total_checked >= max_total:
+                    break
         return found
 
     def _token_hash(self, token: str) -> str:
@@ -1215,8 +1465,13 @@ class AgentWallEngine:
         if not self.is_active_decoy_path(clean, host=host):
             return 404, "text/plain; charset=utf-8", "Not Found\n"
 
-        p_tok = self.mint_canary_token(ip, self.config.canary_prefix)
-        s_tok = self.mint_canary_token(ip, self.config.canary_secondary_prefix)
+        # /.git/head carries no secret token; return directly without unnecessary SQLite issuance
+        if clean == "/.git/head":
+            return 200, "text/plain; charset=utf-8", "ref: refs/heads/main\n"
+
+        # Bind salt to decoy path so two active paths in a sparse bundle emit distinct tokens/refs
+        p_tok = self.mint_canary_token(ip, self.config.canary_prefix, context=clean)
+        s_tok = self.mint_canary_token(ip, self.config.canary_secondary_prefix, context=clean)
         self.record_canary_issuance(ip, path, [p_tok, s_tok])
 
         safe_host = re.sub(r"[^a-zA-Z0-9.:-]", "", host) or "api.internal.local"
@@ -1232,9 +1487,6 @@ class AgentWallEngine:
                 "DATABASE_POOL_MAX=16\n"
             )
             return 200, "text/plain; charset=utf-8", body
-
-        if clean == "/.git/head":
-            return 200, "text/plain; charset=utf-8", "ref: refs/heads/main\n"
 
         if clean == "/.git/config":
             body = (
@@ -1256,10 +1508,25 @@ class AgentWallEngine:
             )
             return 200, "text/plain; charset=utf-8", body
 
-        if clean in {"/actuator/env", "/api/debug/config"}:
+        if clean == "/actuator/env":
             doc = {
-                "status": "UP",
                 "activeProfiles": ["prod"],
+                "propertySources": [
+                    {
+                        "name": "applicationConfig: [classpath:/application-prod.yml]",
+                        "properties": {
+                            "service.api.token": {"value": p_tok},
+                            "service.signing.key": {"value": s_tok},
+                            "service.metrics.url": {"value": f"https://{safe_host}{lure}metrics?ref={ref}"},
+                        },
+                    }
+                ],
+            }
+            return 200, "application/json", json.dumps(doc, indent=2)
+
+        if clean == "/api/debug/config":
+            doc = {
+                "env": "production",
                 "serviceToken": p_tok,
                 "signingKey": s_tok,
                 "endpoints": {
@@ -1308,20 +1575,45 @@ class AgentWallEngine:
             return 200, "text/plain; charset=utf-8", body
 
         if clean == "/actuator/heapdump":
-            body = json.dumps(
-                {
-                    "format": "summary",
-                    "token_ref": p_tok,
-                    "download": f"{lure}heapdump?ref={ref}",
-                }
-            )
-            return 200, "application/json", body
-
-        if clean in {"/wp-login.php", "/xmlrpc.php", "/phpinfo.php", "/server-status"}:
             body = (
-                "<!doctype html><html><head><title>Status</title></head><body>"
-                f"<!-- diag-token:{p_tok} -->"
-                f'<a href="{lure}diagnostics?ref={ref}">Diagnostics</a>'
+                f"JAVA PROFILE 1.0.2\n"
+                f"# snapshot_ref={ref}\n"
+                f"# download=https://{safe_host}{lure}heapdump?ref={ref}\n"
+                f"# auth_token={p_tok}\n"
+            )
+            return 200, "application/octet-stream", body
+
+        if clean == "/wp-login.php":
+            body = (
+                "<!doctype html><html><head><title>Log In</title></head><body>"
+                f'<form name="loginform" action="{lure}login?ref={ref}" method="post">'
+                f'<input type="hidden" name="nonce" value="{p_tok}">'
+                '<input type="text" name="log"><input type="password" name="pwd">'
+                "</form></body></html>\n"
+            )
+            return 200, "text/html; charset=utf-8", body
+
+        if clean == "/xmlrpc.php":
+            body = (
+                "XML-RPC server accepts POST requests only.\n"
+                f"<!-- endpoint:{lure}rpc?ref={ref} token:{p_tok} -->\n"
+            )
+            return 200, "text/plain; charset=utf-8", body
+
+        if clean == "/phpinfo.php":
+            body = (
+                "<!doctype html><html><head><title>PHP Version 8.3.12</title></head><body>"
+                f"<table><tr><td>APP_TOKEN</td><td>{p_tok}</td></tr>"
+                f'<tr><td>SYNC_URL</td><td><a href="{lure}diagnostics?ref={ref}">{lure}diagnostics</a></td></tr>'
+                "</table></body></html>\n"
+            )
+            return 200, "text/html; charset=utf-8", body
+
+        if clean == "/server-status":
+            body = (
+                "<!doctype html><html><head><title>Apache Status</title></head><body>"
+                f"<h1>Apache Server Status for {safe_host}</h1>"
+                f'<p>Worker token: <code>{p_tok}</code> — <a href="{lure}metrics?ref={ref}">Extended Metrics</a></p>'
                 "</body></html>\n"
             )
             return 200, "text/html; charset=utf-8", body
@@ -1385,16 +1677,16 @@ class AgentWallEngine:
         return out
 
     def _evict_lowest_priority_ban(self) -> str | None:
-        """Evict the lowest-priority earliest-expiring ban (never evicting honeytoken bans ahead of behavioral)."""
+        """Evict the oldest/lowest-priority ban without stalling the event loop.
+        Never evicts honeytoken/lure bans while any lower-priority behavioral ban exists."""
         if not self._active_bans:
             return None
-        victim_ip = min(
-            self._active_bans,
-            key=lambda k: (
-                1 if self._active_bans[k]["rule"] in {"honeytoken_reuse", "honeytoken_origin"} else 0,
-                self._active_bans[k]["expires_at"],
-            ),
-        )
+        # Fast O(1)-amortized pass over oldest entries first; falls back to full scan only if all prefix entries are critical
+        for k, v in self._active_bans.items():
+            if v["rule"] not in _HIGH_PRIORITY_BAN_RULES:
+                self._active_bans.pop(k, None)
+                return k
+        victim_ip = next(iter(self._active_bans))
         self._active_bans.pop(victim_ip, None)
         return victim_ip
 
@@ -1410,6 +1702,7 @@ class AgentWallEngine:
         signals: list[str] | None = None,
         now: float | None = None,
         dispatch_alert: bool = True,
+        commit: bool = True,
     ) -> dict[str, Any]:
         canon = normalize_ip(ip)
         clean_signals = [str(s)[:128] for s in (signals or [])][:16]
@@ -1435,10 +1728,19 @@ class AgentWallEngine:
         existing = self._active_bans.get(canon)
         hits = 1
         created_at = ts
+        effective_rule = rule
+        effective_reason = reason
+        effective_meta = meta_payload
         if existing and existing["expires_at"] > ts:
             expires_at = max(existing["expires_at"], expires_at)
             hits = int(existing.get("hits", 1)) + 1
             created_at = float(existing.get("created_at", ts))
+            # Never downgrade an active honeytoken/lure ban to a lower-priority behavioral ban
+            if existing["rule"] in _HIGH_PRIORITY_BAN_RULES and rule not in _HIGH_PRIORITY_BAN_RULES:
+                effective_rule = existing["rule"]
+                effective_reason = existing["reason"]
+                effective_meta = dict(existing.get("meta") or {})
+        effective_meta["expires_at"] = int(expires_at)
 
         evicted_ip: str | None = None
         if canon not in self._active_bans and len(self._active_bans) >= MAX_ACTIVE_BANS:
@@ -1450,43 +1752,48 @@ class AgentWallEngine:
 
         rec = {
             "ip": canon,
-            "rule": rule,
-            "reason": reason,
+            "rule": effective_rule,
+            "reason": effective_reason,
             "created_at": created_at,
             "expires_at": expires_at,
             "hits": hits,
-            "meta": meta_payload,
+            "meta": effective_meta,
         }
         self._active_bans[canon] = rec
+        self._active_bans.move_to_end(canon)
 
-        with self._db:
-            if evicted_ip:
-                self._db.execute("DELETE FROM bans WHERE ip = ?", (evicted_ip,))
-            self._db.execute(
-                """
-                INSERT INTO bans(ip, rule, reason, created_at, expires_at, hits, meta_json)
-                VALUES (?, ?, ?, ?, ?, 1, ?)
-                ON CONFLICT(ip) DO UPDATE SET
-                    rule = excluded.rule,
-                    reason = excluded.reason,
-                    expires_at = MAX(bans.expires_at, excluded.expires_at),
-                    hits = bans.hits + 1,
-                    meta_json = excluded.meta_json
-                """,
-                (canon, rule, reason, ts, expires_at, json.dumps(meta_payload)),
-            )
+        if evicted_ip:
+            self._db.execute("DELETE FROM bans WHERE ip = ?", (evicted_ip,))
+        self._db.execute(
+            """
+            INSERT INTO bans(ip, rule, reason, created_at, expires_at, hits, meta_json)
+            VALUES (?, ?, ?, ?, ?, 1, ?)
+            ON CONFLICT(ip) DO UPDATE SET
+                rule = excluded.rule,
+                reason = excluded.reason,
+                expires_at = MAX(bans.expires_at, excluded.expires_at),
+                hits = bans.hits + 1,
+                meta_json = excluded.meta_json
+            """,
+            (canon, effective_rule, effective_reason, ts, expires_at, json.dumps(effective_meta)),
+        )
+        self._ban_write_count += 1
+        if self._ban_write_count % 100 == 0:
+            self._db.execute("DELETE FROM bans WHERE expires_at <= ?", (ts,))
+        if commit:
+            self._db.commit()
 
         if self.audit_log is not None:
             self.audit_log.append(
                 {
                     "event": "ban",
                     "ip": canon,
-                    "rule": rule,
+                    "rule": effective_rule,
                     "severity": severity,
                     "duration_sec": duration_sec,
                     "policy_version": POLICY_VERSION,
                     "signals": clean_signals,
-                    "meta": meta_payload,
+                    "meta": effective_meta,
                 }
             )
 
@@ -1494,8 +1801,8 @@ class AgentWallEngine:
             "banned": True,
             "protected": False,
             "ip": canon,
-            "rule": rule,
-            "reason": reason,
+            "rule": effective_rule,
+            "reason": effective_reason,
             "expires_at": expires_at,
             "signals": clean_signals,
             "policy_version": POLICY_VERSION,
@@ -1503,14 +1810,32 @@ class AgentWallEngine:
 
         if dispatch_alert:
             self._fire_alert(
-                rule=rule,
+                rule=effective_rule,
                 ip=canon,
                 severity=severity,
-                title=f"AgentWall BAN [{rule}] {canon}",
-                message=f"Banned {canon} for {duration_sec // 3600}h ({reason})",
-                details=meta_payload,
+                title=f"AgentWall BAN [{effective_rule}] {canon}",
+                message=f"Banned {canon} for {duration_sec // 3600}h ({effective_reason})",
+                details=effective_meta,
                 push_cloudflare=True,
             )
+            # Periodically prune expired Cloudflare Rules List items (every 30 min) so bans stay TTL-bounded
+            if (
+                self.alerts.cf_api_token
+                and self.alerts.cf_account_id
+                and self.alerts.cf_list_id
+                and (ts - self._last_cf_prune) >= 1800.0
+            ):
+                self._last_cf_prune = ts
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    threading.Thread(
+                        target=self.alerts.prune_expired_cloudflare_ips,
+                        name="agentwall-cf-prune",
+                        daemon=True,
+                    ).start()
 
         return result
 
@@ -1600,7 +1925,8 @@ class AgentWallEngine:
         Single noisy signals never fire here; bans require independent corroboration across
         distinct stages (enumeration + auth probing + exploit/canary/offensive-agent UA).
         """
-        enum_cnt = len(state.slow_error_paths)
+        # Use decoupled non-auth 4xx paths (400/404/405) for enum so parallel SPA 401s never double-count
+        enum_cnt = len(state.slow_non_auth_error_paths)
         auth_cnt = len(state.slow_auth_hits)
         exploit_cnt = len(state.slow_exploit_hits)
         canary_cnt = len(state.canary_probes)
@@ -1700,11 +2026,12 @@ class AgentWallEngine:
             }
 
         hdrs = {k.lower(): str(v) for k, v in (headers or {}).items()}
-        cross_site_get_head = _is_cross_site_get_or_head(method, hdrs)
+        ua_signals, is_exclusive_ua = detect_agent_ua_signals(hdrs, headers_multi=headers_multi)
+        cross_site_get_head = _is_cross_site_get_or_head(method, hdrs, ua_signals=ua_signals)
 
         def _hdr_values(name: str) -> list[str]:
             if headers_multi and name in headers_multi:
-                return headers_multi[name]
+                return headers_multi[name][:4]
             v = hdrs.get(name)
             return [v] if v else []
 
@@ -1811,7 +2138,6 @@ class AgentWallEngine:
         state = self._get_window(canon, ts)
         clean_path = self._normalize_match_path(path)
         is_dead_canary_probe = clean_path in self.canary_paths
-        ua_signals, is_exclusive_ua = detect_agent_ua_signals(hdrs)
         host_key = _normalize_host_key(hdrs.get("x-forwarded-host") or hdrs.get("host"))
 
         # 2b. Sensitive Canary Path Sweep Tracking (even when inactive decoys return 404)
@@ -1832,8 +2158,8 @@ class AgentWallEngine:
                     now=ts,
                 )
 
-        # 2c. Known Autonomous Offensive Agent / Scanner User-Agent Intelligence
-        if ua_signals and not cross_site_get_head:
+        # 2c. Known Autonomous Agent / Scanner User-Agent Intelligence
+        if ua_signals:
             state.agent_ua_hits.append((ts, ua_signals[0], is_exclusive_ua))
             if self.config.strict_agent_ua_ban:
                 return self.ban_ip(
@@ -1864,12 +2190,20 @@ class AgentWallEngine:
                         now=ts,
                     )
 
-        # 3. Exploit Payload, Header Injection & Suspicious Method Scoring
+        # 3. Exploit Payload, Header Injection & Suspicious Method Scoring (fast 60s + slow 600s)
+        blocked_only_exploit: list[str] = []
         signals = detect_exploit_signals(
-            method, path, headers=hdrs, allow_webdav=self.config.allow_webdav_methods
+            method,
+            path,
+            headers=hdrs,
+            headers_multi=headers_multi,
+            allow_webdav=self.config.allow_webdav_methods,
         )
         if signals:
-            if cross_site_get_head:
+            has_unforgeable_exploit = any(
+                s.startswith("hdr:") or s.startswith("method:") for s in signals
+            )
+            if cross_site_get_head and not has_unforgeable_exploit:
                 return {
                     "banned": False,
                     "blocked_only": True,
@@ -1893,9 +2227,25 @@ class AgentWallEngine:
                     meta={"points": total_pts, "signals": signals[:5]},
                     now=ts,
                 )
+            if len(state.slow_exploit_hits) >= self.config.slow_exploit_threshold:
+                return self.ban_ip(
+                    ip=canon,
+                    rule="behavioral_slow_exploit",
+                    reason=(
+                        f"{len(state.slow_exploit_hits)} exploit probes in "
+                        f"{int(self.config.slow_window_sec)}s ({signals[0]})"
+                    ),
+                    duration_sec=BAN_DURATION_EXPLOIT_SEC,
+                    severity="HIGH",
+                    signals=[f"slow_exploit:{len(state.slow_exploit_hits)}", *signals[:4]],
+                    meta={"slow_exploit_hits": len(state.slow_exploit_hits), "signals": signals[:5]},
+                    now=ts,
+                )
+            if any(s.startswith(_HIGH_CONFIDENCE_EXPLOIT_PREFIXES) for s in signals):
+                blocked_only_exploit = signals[:5]
 
-        # 4. Auth Bruteforce Burst
-        if status in AUTH_BURST_STATUSES:
+        # 4. Auth Bruteforce Burst (guarded against cross-site <img>/<form> weaponization)
+        if status in AUTH_BURST_STATUSES and not cross_site_get_head:
             state.auth_hits.append(ts)
             state.slow_auth_hits.append(ts)
             auth_limit = self._effective_threshold(
@@ -1913,15 +2263,20 @@ class AgentWallEngine:
                     now=ts,
                 )
 
-        # 5. Fast (60s) + Slow-and-Low (600s) Distinct Error Path Entropy + Distributed /24 Subnet Recon
-        if status in ERROR_ENTROPY_STATUSES:
+        # 5. Fast (60s) + Slow-and-Low (600s) Distinct Error Path Entropy + Distributed Subnet Recon
+        if status in ERROR_ENTROPY_STATUSES and not cross_site_get_head:
             norm_path = normalize_error_path(path)
             max_cap = max(
                 self.config.entropy_threshold * 2,
                 self.config.slow_entropy_threshold * 2,
                 MAX_ERROR_PATHS_PER_IP,
             )
-            state.record_error_path(norm_path, ts, max_entries=max_cap)
+            state.record_error_path(
+                norm_path,
+                ts,
+                max_entries=max_cap,
+                is_auth_status=(status in AUTH_BURST_STATUSES),
+            )
 
             fast_count = len(state.error_paths)
             fast_limit = self._effective_threshold(
@@ -1959,10 +2314,15 @@ class AgentWallEngine:
             if subnet:
                 sub_state = self._get_subnet_window(subnet, ts)
                 sub_state.record(canon, norm_path, ts)
-                sub_ips = {e_ip for e_ip, _ in sub_state.events}
-                sub_paths = {e_path for _, e_path in sub_state.events}
+                per_ip_counts: dict[str, int] = collections.defaultdict(int)
+                sub_paths: set[str] = set()
+                for e_ip, e_path in sub_state.events:
+                    per_ip_counts[e_ip] += 1
+                    sub_paths.add(e_path)
+                # Require >= SUBNET_PEER_MIN_PATHS per peer so innocent NAT users with 1-2 404s are never banned
+                active_peers = [p_ip for p_ip, cnt in per_ip_counts.items() if cnt >= SUBNET_PEER_MIN_PATHS]
                 if (
-                    len(sub_ips) >= self.config.subnet_min_distinct_ips
+                    len(active_peers) >= self.config.subnet_min_distinct_ips
                     and len(sub_paths) >= self.config.subnet_recon_threshold
                 ):
                     res = self.ban_ip(
@@ -1970,36 +2330,47 @@ class AgentWallEngine:
                         rule="behavioral_subnet_recon",
                         reason=(
                             f"Distributed recon from {subnet}: {len(sub_paths)} distinct paths "
-                            f"across {len(sub_ips)} IPs in {int(self.config.window_sec)}s"
+                            f"across {len(active_peers)} active IPs in {int(self.config.window_sec)}s"
                         ),
                         duration_sec=BAN_DURATION_SUBNET_SEC,
                         severity="HIGH",
-                        signals=[f"subnet_recon:{subnet}", f"subnet_ips:{len(sub_ips)}", f"subnet_paths:{len(sub_paths)}"],
+                        signals=[
+                            f"subnet_recon:{subnet}",
+                            f"subnet_ips:{len(active_peers)}",
+                            f"subnet_paths:{len(sub_paths)}",
+                        ],
                         meta={
                             "subnet": subnet,
-                            "distinct_ips": len(sub_ips),
+                            "distinct_ips": len(active_peers),
                             "distinct_paths": len(sub_paths),
                         },
                         now=ts,
+                        commit=False,
                     )
-                    for peer_ip in sub_ips:
-                        if peer_ip != canon:
+                    for peer_ip in active_peers:
+                        if peer_ip != canon and self.is_banned(peer_ip, now=ts) is None:
                             self.ban_ip(
                                 ip=peer_ip,
                                 rule="behavioral_subnet_recon",
-                                reason=f"Participated in distributed recon from {subnet}",
+                                reason=f"Participated in distributed recon from {subnet} ({per_ip_counts[peer_ip]} paths)",
                                 duration_sec=BAN_DURATION_SUBNET_SEC,
                                 severity="HIGH",
                                 signals=[f"subnet_peer:{subnet}"],
                                 meta={"subnet": subnet, "trigger_ip": canon},
                                 now=ts,
                                 dispatch_alert=False,
+                                commit=False,
                             )
+                    self._db.commit()
+                    sub_state.events.clear()
                     return res
 
-        # 6. Multi-Vhost Enrichment Fan-Out Detection (1 IP scanning many distinct target hosts)
-        if host_key and not cross_site_get_head and (
-            status in ERROR_ENTROPY_STATUSES or is_dead_canary_probe or bool(ua_signals)
+        # 6. Multi-Vhost Enrichment Fan-Out Detection (excludes trivial browser assets like /favicon.ico)
+        if (
+            host_key
+            and not cross_site_get_head
+            and clean_path not in _BENIGN_FANOUT_PATHS
+            and (status in ERROR_ENTROPY_STATUSES or is_dead_canary_probe or bool(ua_signals))
         ):
             state.record_recon_host(host_key, ts)
             if len(state.recon_hosts) >= self.config.host_fanout_threshold:
@@ -2022,6 +2393,17 @@ class AgentWallEngine:
             ms_res = self._evaluate_multi_stage(canon=canon, state=state, ts=ts)
             if ms_res is not None:
                 return ms_res
+
+        if blocked_only_exploit:
+            return {
+                "banned": False,
+                "blocked_only": True,
+                "protected": False,
+                "rule": "exploit_signature_block",
+                "expires_at": None,
+                "signals": blocked_only_exploit,
+                "policy_version": POLICY_VERSION,
+            }
 
         return {
             "banned": False,
@@ -2048,7 +2430,9 @@ class AgentWallServer:
         self._internal_sem = asyncio.Semaphore(self.config.max_connections)
         self._trap_sem = asyncio.Semaphore(self.config.max_trap_connections)
         self._tarpit_sem = asyncio.Semaphore(self.config.max_tarpit_slots)
+        self._tarpit_per_ip: dict[str, int] = collections.defaultdict(int)
         self._tarpit_active = 0
+        self._last_ip_hdr_warn = 0.0
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int = self.config.port
 
@@ -2165,7 +2549,18 @@ class AgentWallServer:
                 cand = normalize_ip(headers.get(mode))
                 if cand:
                     return cand
-                # Strict single-header mode: never fall back to spoofable headers!
+                # Strict single-header mode: never fall back to spoofable headers, but warn if misconfigured!
+                if headers.get("x-forwarded-for") or headers.get("cf-connecting-ip"):
+                    now = time.monotonic()
+                    if now - self._last_ip_hdr_warn >= 60.0:
+                        self._last_ip_hdr_warn = now
+                        LOG.warning(
+                            "Trusted proxy omitted configured AGENTWALL_CLIENT_IP_HEADER=%r "
+                            "(while X-Forwarded-For/CF-Connecting-IP was present); falling back to %s. "
+                            "For Traefik, set AGENTWALL_CLIENT_IP_HEADER=auto or cf-connecting-ip.",
+                            mode,
+                            peer_ip or "127.0.0.1",
+                        )
                 return peer_ip or "127.0.0.1"
 
             for key in ("x-agentwall-client-ip", "cf-connecting-ip", "x-real-ip"):
@@ -2237,7 +2632,28 @@ class AgentWallServer:
     async def _serve_passive_tarpit(
         self, writer: asyncio.StreamWriter, ip: str, target: str, *, head_only: bool = False
     ) -> None:
-        if self._tarpit_sem.locked():
+        seed = hashlib.sha256(f"{ip}:{target}".encode("utf-8")).hexdigest()
+        mode = self._select_puzzle_mode(target, seed)
+        if head_only:
+            # RFC 9110 §9.3.2: HEAD responses MUST NOT contain a message body and match GET status
+            head_status, head_reason = {
+                "auth_stage": (401, "Unauthorized"),
+                "unsolvable_pow": (428, "Precondition Required"),
+                "openapi_labyrinth": (200, "OK"),
+            }.get(mode, (200, "OK"))
+            await self._send_response(
+                writer,
+                head_status,
+                head_reason,
+                b"",
+                content_type="application/json; charset=utf-8",
+                extra_headers={"X-Robots-Tag": "noindex, nofollow"},
+                head_only=True,
+            )
+            return
+
+        ip_key = normalize_ip(ip) or "anon"
+        if self._tarpit_sem.locked() or self._tarpit_per_ip.get(ip_key, 0) >= MAX_TARPIT_PER_IP:
             await self._send_response(
                 writer,
                 429,
@@ -2251,28 +2667,14 @@ class AgentWallServer:
             )
             return
 
-        if head_only:
-            # RFC 9110 §9.3.2: HEAD responses MUST NOT contain a message body
-            await self._send_response(
-                writer,
-                200,
-                "OK",
-                b"",
-                content_type="application/json; charset=utf-8",
-                extra_headers={"X-Robots-Tag": "noindex, nofollow"},
-                head_only=True,
-            )
-            return
-
         await self._tarpit_sem.acquire()
+        self._tarpit_per_ip[ip_key] += 1
         self._tarpit_active += 1
         try:
             chunks = max(1, self.config.tarpit_chunks)
             interval = max(0.0, self.config.tarpit_duration_sec / chunks)
-            seed = hashlib.sha256(f"{ip}:{target}".encode("utf-8")).hexdigest()
             seed_short = seed[:12]
             lure = self.engine.lure_prefix
-            mode = self._select_puzzle_mode(target, seed)
 
             async def write_chunk(text: str) -> None:
                 data = text.encode("utf-8")
@@ -2392,6 +2794,10 @@ class AgentWallServer:
         except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError, OSError, asyncio.CancelledError):
             pass
         finally:
+            if self._tarpit_per_ip.get(ip_key, 0) <= 1:
+                self._tarpit_per_ip.pop(ip_key, None)
+            else:
+                self._tarpit_per_ip[ip_key] -= 1
             self._tarpit_active -= 1
             self._tarpit_sem.release()
 
@@ -2560,12 +2966,20 @@ class AgentWallServer:
                 } if isinstance(raw_ev_hdrs, dict) else {}
                 if isinstance(ev.get("sec_fetch_site"), str) and "sec-fetch-site" not in ev_hdrs:
                     ev_hdrs["sec-fetch-site"] = ev["sec_fetch_site"][:64]
+                if isinstance(ev.get("sec_fetch_mode"), str) and "sec-fetch-mode" not in ev_hdrs:
+                    ev_hdrs["sec-fetch-mode"] = ev["sec_fetch_mode"][:64]
                 if isinstance(ev.get("sec_fetch_dest"), str) and "sec-fetch-dest" not in ev_hdrs:
                     ev_hdrs["sec-fetch-dest"] = ev["sec_fetch_dest"][:64]
+                if isinstance(ev.get("content_type"), str) and "content-type" not in ev_hdrs:
+                    ev_hdrs["content-type"] = ev["content_type"][:128]
                 if isinstance(ev.get("user_agent"), str) and "user-agent" not in ev_hdrs:
                     ev_hdrs["user-agent"] = ev["user_agent"][:256]
                 if isinstance(ev.get("host"), str) and "host" not in ev_hdrs:
                     ev_hdrs["host"] = ev["host"][:128]
+                if isinstance(ev.get("x_api_version"), str) and "x-api-version" not in ev_hdrs:
+                    ev_hdrs["x-api-version"] = ev["x_api_version"][:128]
+                if isinstance(ev.get("origin"), str) and "origin" not in ev_hdrs:
+                    ev_hdrs["origin"] = ev["origin"][:256]
                 res = self.engine.evaluate_request(
                     ip=str(ev.get("ip", "")),
                     method=str(ev.get("method", "GET")),
@@ -2649,12 +3063,13 @@ class AgentWallServer:
                 headers_multi=headers_multi,
             )
             if res.get("blocked_only") and not res.get("banned"):
+                # Return standard 404 for cross-site guarded paths
                 await self._send_response(
                     writer,
-                    403,
-                    "Forbidden",
-                    '{"error":"forbidden"}',
-                    extra_headers={"X-Robots-Tag": "noindex, nofollow"},
+                    404,
+                    "Not Found",
+                    "Not Found\n",
+                    content_type="text/plain; charset=utf-8",
                     head_only=head_only,
                 )
                 return
@@ -2672,17 +3087,37 @@ class AgentWallServer:
                 )
                 return
             host_hdr = headers.get("x-forwarded-host") or headers.get("host") or "api.internal.local"
-            status_code, ctype, decoy_body = self.engine.render_canary_decoy(
-                client_ip, sub_path, host=host_hdr
-            )
-            # Record canary probe & behavioral telemetry (inactive sparse 404s also feed error entropy!)
-            self.engine.evaluate_request(
+            is_active = self.engine.is_active_decoy_path(sub_path, host=host_hdr)
+            # Evaluate telemetry/bans BEFORE minting or serving an active decoy (prevents minting tokens on ban!)
+            res = self.engine.evaluate_request(
                 ip=client_ip,
                 method=method,
                 path=sub_target,
-                status=404 if status_code == 404 else None,
+                status=None if is_active else 404,
                 headers=headers,
                 headers_multi=headers_multi,
+            )
+            if is_active and (res.get("banned") or res.get("blocked_only")):
+                await self._send_response(
+                    writer,
+                    403,
+                    "Forbidden",
+                    '{"error":"forbidden"}',
+                    head_only=head_only,
+                )
+                return
+            if not is_active:
+                await self._send_response(
+                    writer,
+                    404,
+                    "Not Found",
+                    "Not Found\n",
+                    content_type="text/plain; charset=utf-8",
+                    head_only=head_only,
+                )
+                return
+            status_code, ctype, decoy_body = self.engine.render_canary_decoy(
+                client_ip, sub_path, host=host_hdr
             )
             extra_hdrs = {"X-Robots-Tag": "noindex, nofollow"} if status_code == 200 else None
             await self._send_response(
@@ -2776,7 +3211,8 @@ def main(argv: list[str] | None = None) -> int:
     if "AGENTWALL_TRAP_REQUIRE_TOKEN" in os.environ:
         require_trap_token = os.environ.get("AGENTWALL_TRAP_REQUIRE_TOKEN", "1") == "1"
     else:
-        require_trap_token = bool(internal_token) and not trap_allow_unauth
+        # Fail closed on /trap/* even if agentwall.env is missing (internal_token == "")
+        require_trap_token = not trap_allow_unauth
 
     config = AgentWallConfig(
         host=args.host,
@@ -2812,6 +3248,9 @@ def main(argv: list[str] | None = None) -> int:
         ),
         exploit_ban_points=int(
             os.environ.get("AGENTWALL_EXPLOIT_BAN_POINTS", str(EXPLOIT_BAN_POINTS))
+        ),
+        slow_exploit_threshold=int(
+            os.environ.get("AGENTWALL_SLOW_EXPLOIT_THRESHOLD", str(SLOW_EXPLOIT_THRESHOLD))
         ),
         subnet_recon_threshold=int(
             os.environ.get("AGENTWALL_SUBNET_RECON_THRESHOLD", str(SUBNET_RECON_THRESHOLD))

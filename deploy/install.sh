@@ -106,6 +106,8 @@ import os, secrets, sys
 path, state_dir = sys.argv[1], sys.argv[2]
 token = secrets.token_hex(32)
 hmac_secret = secrets.token_hex(32)
+lure_roots = ("/_ops/v2", "/_internal/api", "/_sys/v1", "/_edge/sync", "/_meta/v2")
+lure_root = secrets.choice(lure_roots)
 lure_slug = secrets.token_hex(4)
 content = (
     "# AgentWall environment configuration (mode 0640 root:agentwall)\n"
@@ -119,7 +121,7 @@ content = (
     "AGENTWALL_CANARY_SECONDARY_PREFIX=sk_live_\n"
     "# Anti-honeypot-detection profile ('sparse', 'node', 'python', 'go', 'java', 'php', 'ops', 'all'):\n"
     "AGENTWALL_CANARY_PROFILE=sparse\n"
-    f"AGENTWALL_LURE_PREFIX=/_ops/v2/s-{lure_slug}/\n"
+    f"AGENTWALL_LURE_PREFIX={lure_root}/{lure_slug}/\n"
     "AGENTWALL_CLIENT_IP_HEADER=x-agentwall-client-ip\n"
     "AGENTWALL_THRESHOLD_JITTER=3\n"
     "AGENTWALL_TRAP_REQUIRE_TOKEN=1\n"
