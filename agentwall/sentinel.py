@@ -60,6 +60,15 @@ DEFAULT_WATCHED_PROC_PREFIXES: tuple[str, ...] = (
     "socat",
     "curl",
     "wget",
+    "chisel",
+    "frpc",
+    "frps",
+    "gost",
+    "ligolo",
+    "artex",
+    "mitmproxy",
+    "nuclei",
+    "sqlmap",
 )
 
 PROC_RE = re.compile(r'\("([^"]+)"\s*,\s*pid=(\d+)')

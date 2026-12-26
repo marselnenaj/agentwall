@@ -140,11 +140,22 @@ func TestMiddlewareSyncAndEnforcement(t *testing.T) {
 		t.Fatal("statusRecorder.Unwrap() must return underlying ResponseWriter")
 	}
 
-	// 5. Round 4 L-1: 0.0.0.0/8 and :: are protected; Close() exits cleanly
+	// 5. Round 4 L-1: 0.0.0.0/8 and :: are protected; 4xx telemetry forwards sanitized UA/Host; Close() exits cleanly
 	for _, prot := range []string{"0.0.0.0", "0.1.2.3", "::", "169.254.169.254"} {
 		if !IsProtectedIP(prot) {
 			t.Fatalf("expected %s to be protected", prot)
 		}
+	}
+	notFoundHandler := c.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	req404 := httptest.NewRequest(http.MethodGet, "http://api.example.com/missing", nil)
+	req404.RemoteAddr = "203.0.113.15:54321"
+	req404.Header.Set("User-Agent", "norma/0.4")
+	rec404 := httptest.NewRecorder()
+	notFoundHandler.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec404.Code)
 	}
 	c.Close()
 }

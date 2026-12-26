@@ -261,6 +261,8 @@ describe("AgentWall Node client (stealth HMAC)", () => {
           headers: {
             "sec-fetch-site": "cross-site",
             "sec-fetch-dest": "image",
+            "user-agent": "artex-enrich/1.0",
+            host: "api.example.com",
             cookie: "session=must-not-leak",
           },
         },
@@ -273,6 +275,8 @@ describe("AgentWall Node client (stealth HMAC)", () => {
       assert.ok(ev6);
       assert.equal(ev6.sec_fetch_site, "cross-site");
       assert.equal(ev6.sec_fetch_dest, "image");
+      assert.equal(ev6.user_agent, "artex-enrich/1.0");
+      assert.equal(ev6.host, "api.example.com");
       assert.equal(JSON.stringify(ev6).includes("must-not-leak"), false);
 
       await new Promise((r) => setTimeout(r, 50));

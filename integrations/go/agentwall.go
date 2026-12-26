@@ -55,6 +55,16 @@ type telemetryEvent struct {
 	CanaryTokenViaHeader bool   `json:"canary_token_via_header,omitempty"`
 	SecFetchSite         string `json:"sec_fetch_site,omitempty"`
 	SecFetchDest         string `json:"sec_fetch_dest,omitempty"`
+	UserAgent            string `json:"user_agent,omitempty"`
+	Host                 string `json:"host,omitempty"`
+}
+
+func truncateHeader(raw string, maxLen int) string {
+	s := strings.TrimSpace(raw)
+	if len(s) > maxLen {
+		return s[:maxLen]
+	}
+	return s
 }
 
 // Config configures an AgentWall Go middleware client.
@@ -525,6 +535,10 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 				c.mu.Lock()
 				c.bans[ip] = time.Now().Add(7 * 24 * time.Hour)
 				c.mu.Unlock()
+				reqHost := r.Header.Get("X-Forwarded-Host")
+				if reqHost == "" {
+					reqHost = r.Host
+				}
 				c.enqueueTelemetry(telemetryEvent{
 					IP:                   ip,
 					Method:               r.Method,
@@ -534,6 +548,8 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 					CanaryTokenViaHeader: viaAuthHeader,
 					SecFetchSite:         secSite,
 					SecFetchDest:         secDest,
+					UserAgent:            truncateHeader(r.Header.Get("User-Agent"), 160),
+					Host:                 truncateHeader(reqHost, 128),
 				})
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -545,6 +561,10 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		if rec.status >= 400 && rec.status < 500 && ip != "" && !IsProtectedIP(ip) {
+			reqHost := r.Header.Get("X-Forwarded-Host")
+			if reqHost == "" {
+				reqHost = r.Host
+			}
 			c.enqueueTelemetry(telemetryEvent{
 				IP:           ip,
 				Method:       r.Method,
@@ -552,6 +572,8 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 				Status:       rec.status,
 				SecFetchSite: strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))),
 				SecFetchDest: strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))),
+				UserAgent:    truncateHeader(r.Header.Get("User-Agent"), 160),
+				Host:         truncateHeader(reqHost, 128),
 			})
 		}
 	})

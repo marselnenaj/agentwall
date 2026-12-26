@@ -130,5 +130,40 @@ describe("AgentWall Cloudflare Worker (zero-VPS edge edition)", () => {
     }
     await Promise.all(pending);
     assert.equal(kv.store.get("ban:203.0.113.99"), undefined);
+
+    // 7. Anti-honeypot-detection stack profiles return 200 ONLY on active decoys and realistic 404 on others
+    const nodeEnv = { ...env, AGENTWALL_CANARY_PROFILE: "node" };
+    const rNodeEnv = await worker.fetch(
+      new Request("https://app.example.com/.env", { headers: { "cf-connecting-ip": "203.0.113.101" } }),
+      nodeEnv,
+      ctx
+    );
+    assert.equal(rNodeEnv.status, 200);
+    const rNodeGit = await worker.fetch(
+      new Request("https://app.example.com/.git/config", { headers: { "cf-connecting-ip": "203.0.113.101" } }),
+      nodeEnv,
+      ctx
+    );
+    assert.equal(rNodeGit.status, 404);
+    const rNodeSql = await worker.fetch(
+      new Request("https://app.example.com/backup.sql", { headers: { "cf-connecting-ip": "203.0.113.101" } }),
+      nodeEnv,
+      ctx
+    );
+    assert.equal(rNodeSql.status, 404);
+
+    // Sparse mode selects exactly one consistent bundle per host
+    const sparseEnv = { ...env, AGENTWALL_CANARY_PROFILE: "sparse" };
+    let activeCount = 0;
+    for (const p of ["/.env", "/.git/config", "/backup.sql"]) {
+      const r = await worker.fetch(
+        new Request(`https://app.example.com${p}`, { headers: { "cf-connecting-ip": "203.0.113.102" } }),
+        sparseEnv,
+        ctx
+      );
+      if (r.status === 200) activeCount += 1;
+      else assert.equal(r.status, 404);
+    }
+    assert.ok(activeCount <= 1, `Sparse mode must expose at most 1 sensitive artifact family, got ${activeCount}`);
   });
 });

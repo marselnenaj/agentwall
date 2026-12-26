@@ -427,6 +427,10 @@ export class AgentWallClient {
     const crossSite = isCrossSiteGetOrHead(method, headers);
     const secFetchSite = _getHeaderCI(headers, "sec-fetch-site");
     const secFetchDest = _getHeaderCI(headers, "sec-fetch-dest");
+    const userAgent = _getHeaderCI(headers, "user-agent").replace(/[\r\n\x00-\x1f]/g, "").slice(0, 160);
+    const hostHdr = (_getHeaderCI(headers, "x-forwarded-host") || _getHeaderCI(headers, "host"))
+      .replace(/[\r\n\x00-\x1f]/g, "")
+      .slice(0, 128);
     const sendToken = hit && (!crossSite || hit.viaAuthHeader) ? hit.token : null;
     if (this._telemetryQueue.length >= MAX_TELEMETRY_QUEUE) {
       this._telemetryQueue.shift();
@@ -438,6 +442,8 @@ export class AgentWallClient {
       status: Number(status) || 0,
       ...(secFetchSite ? { sec_fetch_site: secFetchSite } : {}),
       ...(secFetchDest ? { sec_fetch_dest: secFetchDest } : {}),
+      ...(userAgent ? { user_agent: userAgent } : {}),
+      ...(hostHdr ? { host: hostHdr } : {}),
       ...(sendToken ? { canary_token: sendToken } : {}),
       ...(sendToken && hit.viaAuthHeader ? { canary_token_via_header: true } : {}),
     });
@@ -502,6 +508,10 @@ export class AgentWallClient {
     const crossSite = isCrossSiteGetOrHead(method, headers);
     const secFetchSite = _getHeaderCI(headers, "sec-fetch-site");
     const secFetchDest = _getHeaderCI(headers, "sec-fetch-dest");
+    const userAgent = _getHeaderCI(headers, "user-agent").replace(/[\r\n\x00-\x1f]/g, "").slice(0, 160);
+    const hostHdr = (_getHeaderCI(headers, "x-forwarded-host") || _getHeaderCI(headers, "host"))
+      .replace(/[\r\n\x00-\x1f]/g, "")
+      .slice(0, 128);
     const sendToken = hit && (!crossSite || hit.viaAuthHeader) ? hit.token : null;
     const payload = {
       ip: canon,
@@ -510,6 +520,8 @@ export class AgentWallClient {
       status: Number(status) || 0,
       ...(secFetchSite ? { sec_fetch_site: secFetchSite } : {}),
       ...(secFetchDest ? { sec_fetch_dest: secFetchDest } : {}),
+      ...(userAgent ? { user_agent: userAgent } : {}),
+      ...(hostHdr ? { host: hostHdr } : {}),
       ...(sendToken ? { canary_token: sendToken } : {}),
       ...(sendToken && hit.viaAuthHeader ? { canary_token_via_header: true } : {}),
     };
@@ -584,9 +596,13 @@ export class AgentWallClient {
         if (res.statusCode >= 400 && res.statusCode < 500) {
           const secFetchSite = _getHeaderCI(req.headers, "sec-fetch-site");
           const secFetchDest = _getHeaderCI(req.headers, "sec-fetch-dest");
+          const userAgent = _getHeaderCI(req.headers, "user-agent");
+          const hostHdr = _getHeaderCI(req.headers, "x-forwarded-host") || _getHeaderCI(req.headers, "host");
           const safeHeaders = {};
           if (secFetchSite) safeHeaders["sec-fetch-site"] = secFetchSite;
           if (secFetchDest) safeHeaders["sec-fetch-dest"] = secFetchDest;
+          if (userAgent) safeHeaders["user-agent"] = userAgent;
+          if (hostHdr) safeHeaders["host"] = hostHdr;
           this.enqueueTelemetry({
             ip,
             method: req.method,

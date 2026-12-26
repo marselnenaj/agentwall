@@ -956,6 +956,163 @@ class TestLiveLoopbackServer(unittest.IsolatedAsyncioTestCase):
         if _os.name == "posix" and _sys.platform == "linux":
             self.assertTrue(res["non_dumpable"])
 
+    async def test_anti_honeypot_sparse_profile_and_canary_sweep_live(self) -> None:
+        # Invalid canary_profile must fail validation cleanly
+        with self.assertRaises(ValueError):
+            AgentWallConfig(db_path=":memory:", canary_profile="nonexistent").validate()
+
+        sparse_cfg = AgentWallConfig(
+            host="127.0.0.1",
+            port=0,
+            db_path=":memory:",
+            hmac_secret=b"sparse-profile-hmac-secret-32b!!",
+            internal_token="sparse-tok-123",
+            require_trap_token=True,
+            canary_profile="node",
+        )
+        sparse_eng = AgentWallEngine(sparse_cfg, alerts=self.alerts)
+        sparse_srv = AgentWallServer(sparse_eng)
+        await sparse_srv.start()
+        try:
+            async def req(path: str, ip: str, ua: str = "Mozilla/5.0") -> tuple[int, dict[str, str], bytes]:
+                def _call() -> tuple[int, dict[str, str], bytes]:
+                    conn = http.client.HTTPConnection("127.0.0.1", sparse_srv.bound_port, timeout=5)
+                    try:
+                        conn.request(
+                            "GET",
+                            path,
+                            headers={
+                                "X-AgentWall-Token": "sparse-tok-123",
+                                "X-AgentWall-Client-IP": ip,
+                                "X-Forwarded-Host": "api.example.com",
+                                "User-Agent": ua,
+                            },
+                        )
+                        r = conn.getresponse()
+                        return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+                    finally:
+                        conn.close()
+                return await asyncio.to_thread(_call)
+
+            ip = "198.51.100.180"
+            # Under 'node' profile, /.env is active (200) while /.git/config, /backup.sql, /wp-login.php return 404
+            st_env, h_env, b_env = await req("/trap/.env", ip)
+            self.assertEqual(st_env, 200)
+            self.assertEqual(h_env.get("x-robots-tag"), "noindex, nofollow")
+            self.assertIn(b"SERVICE_API_KEY=", b_env)
+
+            st_git, h_git, b_git = await req("/trap/.git/config", ip)
+            self.assertEqual(st_git, 404)
+            self.assertNotIn("x-robots-tag", h_git)
+            self.assertEqual(b_git, b"Not Found\n")
+
+            st_sql, _, _ = await req("/trap/backup.sql", ip)
+            self.assertEqual(st_sql, 404)
+
+            # 4th distinct dead canary path completes behavioral_canary_sweep -> bans IP!
+            st_wp, _, _ = await req("/trap/wp-login.php", ip)
+            self.assertEqual(st_wp, 404)
+            ban = sparse_eng.is_banned(ip)
+            self.assertIsNotNone(ban)
+            assert ban is not None
+            self.assertEqual(ban["rule"], "behavioral_canary_sweep")
+
+            # Once banned, even hitting active /trap/.env returns stealth 403 without minting fresh tokens
+            st_after, _, b_after = await req("/trap/.env", ip)
+            self.assertEqual(st_after, 403)
+            self.assertEqual(b_after, b'{"error":"forbidden"}')
+        finally:
+            await sparse_srv.stop()
+            sparse_eng.close()
+
+    async def test_multi_stage_agent_ua_header_injection_host_fanout_and_selftest(self) -> None:
+        from agentwall.selftest import run_selftest
+
+        # 1. Built-in adversarial & false-positive regression lab must pass 100%
+        lab = run_selftest()
+        self.assertTrue(lab["ok"], f"Self-test failures: {[s for s in lab['scenarios'] if not s['passed']]}")
+        self.assertGreaterEqual(lab["total"], 14)
+
+        # 2. Telemetry endpoint forwards user_agent & host to trigger multi-stage & agent UA rules
+        ip_ua = "198.51.100.181"
+        st_t, _, body_t = await self._request(
+            "POST",
+            "/internal/telemetry",
+            headers={"X-AgentWall-Token": self.token, "Content-Type": "application/json"},
+            body=json.dumps({
+                "events": [
+                    {"ip": ip_ua, "method": "GET", "path": "/a", "status": 404, "user_agent": "Nuclei/3.3", "host": "a.example.com"},
+                    {"ip": ip_ua, "method": "GET", "path": "/b", "status": 404, "user_agent": "Nuclei/3.3", "host": "a.example.com"},
+                    {"ip": ip_ua, "method": "GET", "path": "/c", "status": 404, "user_agent": "Nuclei/3.3", "host": "a.example.com"},
+                ]
+            }).encode("utf-8"),
+        )
+        self.assertEqual(st_t, 200)
+        parsed = json.loads(body_t)
+        self.assertTrue(parsed["results"][-1]["banned"])
+        self.assertEqual(parsed["results"][-1]["rule"], "behavioral_multi_stage")
+        self.assertIn("kill_chain:agent_ua+active_probe", parsed["results"][-1]["signals"])
+
+        # Exclusive ARTEX worker UA (norma/0.4) hitting 3 times triggers agent_ua_burst directly
+        ip_norma = "198.51.100.185"
+        st_n, _, body_n = await self._request(
+            "POST",
+            "/internal/telemetry",
+            headers={"X-AgentWall-Token": self.token, "Content-Type": "application/json"},
+            body=json.dumps({
+                "events": [
+                    {"ip": ip_norma, "method": "GET", "path": "/p1", "status": 404, "user_agent": "norma/0.4"},
+                    {"ip": ip_norma, "method": "GET", "path": "/p2", "status": 404, "user_agent": "norma/0.4"},
+                    {"ip": ip_norma, "method": "GET", "path": "/p3", "status": 404, "user_agent": "norma/0.4"},
+                ]
+            }).encode("utf-8"),
+        )
+        self.assertEqual(st_n, 200)
+        parsed_n = json.loads(body_n)
+        self.assertTrue(parsed_n["results"][-1]["banned"])
+        self.assertEqual(parsed_n["results"][-1]["rule"], "agent_ua_burst")
+        self.assertIn("ua:norma/", parsed_n["results"][-1]["signals"])
+
+        # 3. Strict agent UA mode bans offensive scanner on 1st request
+        strict_eng = AgentWallEngine(
+            AgentWallConfig(db_path=":memory:", hmac_secret=b"strict-ua-secret-32-bytes-ok!!!!", strict_agent_ua_ban=True)
+        )
+        try:
+            r_sc = strict_eng.evaluate_request(
+                ip="198.51.100.182",
+                path="/",
+                headers={"User-Agent": "Nuclei - Open-source project"},
+            )
+            self.assertTrue(r_sc["banned"])
+            self.assertEqual(r_sc["rule"], "agent_ua_signature")
+            self.assertIn("ua:nuclei", r_sc["signals"])
+            # Benign browser still allowed in strict mode
+            r_ok = strict_eng.evaluate_request(
+                ip="198.51.100.183",
+                path="/",
+                headers={"User-Agent": "Mozilla/5.0 Chrome/131.0"},
+            )
+            self.assertFalse(r_ok["banned"])
+        finally:
+            strict_eng.close()
+
+        # 4. Header-borne cloud IMDS SSRF & SSTI probes score and ban cleanly
+        ip_hdr = "198.51.100.184"
+        r1 = self.engine.evaluate_request(
+            ip=ip_hdr,
+            path="/api/v1/fetch",
+            headers={"Referer": "http://169.254.169.254/latest/meta-data/"},
+        )
+        self.assertFalse(r1["banned"])
+        r2 = self.engine.evaluate_request(
+            ip=ip_hdr,
+            path="/api/v1/fetch",
+            headers={"User-Agent": "{{7*7}}"},
+        )
+        self.assertTrue(r2["banned"])
+        self.assertEqual(r2["rule"], "behavioral_exploit_score")
+        self.assertTrue(any(s.startswith("hdr:") for s in r2["signals"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -169,6 +169,28 @@ class TestPythonASGIMiddleware(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mw_404.is_banned(victim_ip))
         self.assertIsNone(self.engine.is_banned(victim_ip))
 
+        # 5. ASGI middleware forwards bounded user_agent & host on 4xx telemetry -> catches autonomous agent UA + probes
+        agent_ip = "198.51.100.223"
+        for i in range(3):
+            sent_ag: list[dict[str, Any]] = []
+            await mw_404(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": f"/probe-agent-{i}",
+                    "query_string": b"",
+                    "headers": [(b"user-agent", b"norma/0.4"), (b"host", b"api.example.com")],
+                    "client": (agent_ip, 55556),
+                },
+                None,
+                lambda m: sent_ag.append(m) or asyncio.sleep(0),
+            )
+        await asyncio.sleep(0.2)
+        ban_ag = self.engine.is_banned(agent_ip)
+        self.assertIsNotNone(ban_ag)
+        assert ban_ag is not None
+        self.assertEqual(ban_ag["rule"], "agent_ua_burst")
+
     def test_multi_stack_audit_cli_json_output(self) -> None:
         proc = subprocess.run(
             ["bash", str(REPO_ROOT / "cli" / "agentwall-audit.sh"), "--json"],

@@ -29,6 +29,39 @@ const CANARY_PATHS = new Set([
   "/server-status",
 ]);
 
+// Anti-honeypot-detection profiles: at most ONE sensitive artifact family per host.
+export const CANARY_PROFILES = {
+  all: CANARY_PATHS,
+  node: new Set(["/.env", "/swagger-internal.json", "/api/debug/config"]),
+  python: new Set(["/.env", "/swagger-internal.json", "/api/debug/config"]),
+  go: new Set(["/.env", "/swagger-internal.json", "/api/debug/config"]),
+  java: new Set(["/actuator/env", "/actuator/heapdump", "/swagger-internal.json"]),
+  php: new Set(["/.env", "/wp-login.php", "/xmlrpc.php", "/phpinfo.php"]),
+  ops: new Set(["/swagger-internal.json", "/api/debug/config"]),
+};
+
+const SPARSE_CANARY_BUNDLES = [
+  new Set(["/.env", "/swagger-internal.json"]),
+  new Set(["/.git/head", "/.git/config", "/swagger-internal.json"]),
+  new Set(["/backup.sql", "/api/debug/config"]),
+  new Set(["/api/debug/config", "/swagger-internal.json", "/actuator/env"]),
+];
+
+export async function getActiveDecoyPaths(secret, profileRaw, hostname) {
+  const prof = String(profileRaw || "all").trim().toLowerCase() || "all";
+  if (prof === "sparse") {
+    const cleanHost = String(hostname || "default")
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .replace(/[^a-z0-9._:-]/g, "") || "default";
+    const hHex = await hmacHex(secret, `v3:decoy-bundle:${cleanHost}`);
+    const idx = parseInt(hHex.slice(0, 2), 16) % SPARSE_CANARY_BUNDLES.length;
+    return SPARSE_CANARY_BUNDLES[idx];
+  }
+  return CANARY_PROFILES[prof] || CANARY_PATHS;
+}
+
 const DEFAULT_LURE_PREFIX = "/_ops/v2/";
 const BAN_TTL_SEC = 7 * 86400;
 const MAX_TOKEN_CANDIDATES = 16;
@@ -305,8 +338,15 @@ export default {
       );
     }
 
-    // 4. Dead recon canary decoy -> mint realistic per-IP stealth HMAC key
+    // 4. Dead recon canary decoy -> respect anti-honeypot-detection profile (active => 200, inactive => 404)
     if (CANARY_PATHS.has(normPath)) {
+      const activeDecoys = await getActiveDecoyPaths(secret, env.AGENTWALL_CANARY_PROFILE, url.hostname);
+      if (!activeDecoys.has(normPath)) {
+        return new Response("Not Found\n", {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+        });
+      }
       const tok = await mintStealthHoneytoken(secret, ip, prefix);
       const ref = tok.slice(-8);
       if (normPath.startsWith("/.env")) {
@@ -314,6 +354,25 @@ export default {
           `APP_ENV=production\n` +
           `SERVICE_API_KEY=${tok}\n` +
           `INTERNAL_SYNC_URL=https://${url.host}${lurePrefix}token-exchange?ref=${ref}\n`;
+        return new Response(body, { status: 200, headers: stealthHeaders("text/plain; charset=utf-8") });
+      }
+      if (normPath === "/.git/head") {
+        return new Response("ref: refs/heads/main\n", {
+          status: 200,
+          headers: stealthHeaders("text/plain; charset=utf-8"),
+        });
+      }
+      if (normPath === "/.git/config") {
+        const body =
+          "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n" +
+          `[remote "origin"]\n\turl = https://deploy:${tok}@${url.host}${lurePrefix}repo.git\n`;
+        return new Response(body, { status: 200, headers: stealthHeaders("text/plain; charset=utf-8") });
+      }
+      if (normPath === "/backup.sql" || normPath === "/db.sql" || normPath === "/admin/backup.sql") {
+        const body =
+          `-- PostgreSQL logical snapshot header\n-- Snapshot ref: ${ref}\n` +
+          `INSERT INTO service_tokens VALUES (1, '${tok}');\n` +
+          `-- Restore endpoint: https://${url.host}${lurePrefix}restore?ref=${ref}\n`;
         return new Response(body, { status: 200, headers: stealthHeaders("text/plain; charset=utf-8") });
       }
       return new Response(

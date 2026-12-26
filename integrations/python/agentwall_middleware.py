@@ -246,16 +246,25 @@ class AgentWallASGIMiddleware:
         return res[0] if res else None
 
     @staticmethod
-    def _get_sec_fetch(scope: dict[str, Any]) -> tuple[str, str]:
+    def _get_telemetry_meta(scope: dict[str, Any]) -> tuple[str, str, str, str]:
         site = ""
         dest = ""
+        ua = ""
+        host = ""
+        fwd_host = ""
         for raw_k, raw_v in scope.get("headers", []):
             low = raw_k.lower()
             if low == b"sec-fetch-site":
-                site = raw_v.decode("latin-1", errors="ignore").strip().lower()
+                site = raw_v.decode("latin-1", errors="ignore").strip().lower()[:64]
             elif low == b"sec-fetch-dest":
-                dest = raw_v.decode("latin-1", errors="ignore").strip().lower()
-        return site, dest
+                dest = raw_v.decode("latin-1", errors="ignore").strip().lower()[:64]
+            elif low == b"user-agent":
+                ua = raw_v.decode("latin-1", errors="ignore").strip()[:160]
+            elif low == b"x-forwarded-host":
+                fwd_host = raw_v.decode("latin-1", errors="ignore").strip()[:128]
+            elif low == b"host":
+                host = raw_v.decode("latin-1", errors="ignore").strip()[:128]
+        return site, dest, ua, (fwd_host or host)
 
     def _sync_bans_blocking(self) -> bool:
         req = urllib.request.Request(
@@ -381,7 +390,7 @@ class AgentWallASGIMiddleware:
         if hit:
             verified_tok, via_auth_header = hit
             method = str(scope.get("method", "GET")).upper()
-            sec_site, sec_dest = self._get_sec_fetch(scope)
+            sec_site, sec_dest, ua, host_hdr = self._get_telemetry_meta(scope)
             cross_site_get_head = method in {"GET", "HEAD"} and sec_site == "cross-site"
             if (not cross_site_get_head or via_auth_header) and ip and not is_protected_ip(ip):
                 with self._lock:
@@ -398,6 +407,10 @@ class AgentWallASGIMiddleware:
                     payload["sec_fetch_site"] = sec_site
                 if sec_dest:
                     payload["sec_fetch_dest"] = sec_dest
+                if ua:
+                    payload["user_agent"] = ua
+                if host_hdr:
+                    payload["host"] = host_hdr
                 # Use bounded telemetry queue with immediate flush (fast ban propagation, zero thread explosion)
                 self._enqueue_telemetry(payload, immediate=True)
             await self._send_403(send)
@@ -414,7 +427,7 @@ class AgentWallASGIMiddleware:
 
         code = status_holder["code"]
         if 400 <= code < 500 and ip and not is_protected_ip(ip):
-            sec_site, sec_dest = self._get_sec_fetch(scope)
+            sec_site, sec_dest, ua, host_hdr = self._get_telemetry_meta(scope)
             ev: dict[str, Any] = {
                 "ip": ip,
                 "method": str(scope.get("method", "GET")).upper(),
@@ -425,4 +438,8 @@ class AgentWallASGIMiddleware:
                 ev["sec_fetch_site"] = sec_site
             if sec_dest:
                 ev["sec_fetch_dest"] = sec_dest
+            if ua:
+                ev["user_agent"] = ua
+            if host_hdr:
+                ev["host"] = host_hdr
             self._enqueue_telemetry(ev)

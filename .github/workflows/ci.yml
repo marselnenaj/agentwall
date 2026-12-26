@@ -33,6 +33,9 @@ jobs:
       - name: Run Python daemon, sentinel & ASGI integration tests
         run: python3 -W error -m unittest discover -s tests -v
 
+      - name: Run built-in adversarial & false-positive self-test lab
+        run: python3 -W error -m agentwall.selftest
+
       - name: Run Node.js client & Cloudflare Worker tests
         run: node --test tests/test_node_client.mjs tests/test_cloudflare_worker.mjs
 

@@ -49,6 +49,10 @@ http:
           - "X-API-Key"
           - "X-Auth-Token"
           - "Cookie"
+          - "User-Agent"
+          - "Referer"
+          - "Origin"
+          - "X-Api-Version"
           - "Sec-Fetch-Site"
           - "Sec-Fetch-Dest"
 
@@ -65,6 +69,10 @@ http:
           - "X-API-Key"
           - "X-Auth-Token"
           - "Cookie"
+          - "User-Agent"
+          - "Referer"
+          - "Origin"
+          - "X-Api-Version"
           - "Sec-Fetch-Site"
           - "Sec-Fetch-Dest"
 

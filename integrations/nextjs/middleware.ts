@@ -11,6 +11,7 @@
  * Environment variables:
  *   - AGENTWALL_HMAC_SECRET (required, 32+ random bytes)
  *   - AGENTWALL_CANARY_PREFIX (optional, default "ak_live_")
+ *   - AGENTWALL_CANARY_PROFILE (optional: "sparse", "node", "python", "go", "java", "php", "ops", or "all")
  *   - AGENTWALL_LURE_PREFIX (optional, default "/_ops/v2/")
  *   - AGENTWALL_TRUSTED_IP_HEADER (optional, e.g. "x-vercel-forwarded-for" or "cf-connecting-ip")
  */
@@ -36,6 +37,34 @@ const CANARY_PATHS = new Set([
   "/phpinfo.php",
   "/server-status",
 ]);
+
+const CANARY_PROFILES: Record<string, Set<string>> = {
+  all: CANARY_PATHS,
+  node: new Set(["/.env", "/swagger-internal.json", "/api/debug/config"]),
+  python: new Set(["/.env", "/swagger-internal.json", "/api/debug/config"]),
+  go: new Set(["/.env", "/swagger-internal.json", "/api/debug/config"]),
+  java: new Set(["/actuator/env", "/actuator/heapdump", "/swagger-internal.json"]),
+  php: new Set(["/.env", "/wp-login.php", "/xmlrpc.php", "/phpinfo.php"]),
+  ops: new Set(["/swagger-internal.json", "/api/debug/config"]),
+};
+
+const SPARSE_CANARY_BUNDLES: Set<string>[] = [
+  new Set(["/.env", "/swagger-internal.json"]),
+  new Set(["/.git/head", "/.git/config", "/swagger-internal.json"]),
+  new Set(["/backup.sql", "/api/debug/config"]),
+  new Set(["/api/debug/config", "/swagger-internal.json", "/actuator/env"]),
+];
+
+async function getActiveDecoyPaths(secret: string, profileRaw: string | undefined, hostname: string): Promise<Set<string>> {
+  const prof = String(profileRaw || "node").trim().toLowerCase() || "node";
+  if (prof === "sparse") {
+    const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/[^a-z0-9._:-]/g, "") || "default";
+    const hHex = await hmacHex(secret, `v3:decoy-bundle:${cleanHost}`);
+    const idx = parseInt(hHex.slice(0, 2), 16) % SPARSE_CANARY_BUNDLES.length;
+    return SPARSE_CANARY_BUNDLES[idx];
+  }
+  return CANARY_PROFILES[prof] || CANARY_PROFILES.node;
+}
 
 const DEFAULT_LURE_PREFIX = "/_ops/v2/";
 const MAX_TOKEN_CANDIDATES = 16;
@@ -218,8 +247,19 @@ export async function middleware(request: NextRequest) {
     );
   }
 
-  // 3. Dead recon canary path -> serve realistic stealth decoy
+  // 3. Dead recon canary path -> serve realistic stealth decoy (respecting anti-honeypot profile)
   if (CANARY_PATHS.has(normPath)) {
+    const activeDecoys = await getActiveDecoyPaths(
+      secret,
+      process.env.AGENTWALL_CANARY_PROFILE,
+      request.nextUrl.hostname
+    );
+    if (!activeDecoys.has(normPath)) {
+      return new NextResponse("Not Found\n", {
+        status: 404,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
     const tok = await mintHoneytoken(secret, ip, prefix);
     const ref = tok.slice(-8);
     if (normPath.startsWith("/.env")) {
@@ -227,6 +267,21 @@ export async function middleware(request: NextRequest) {
         `APP_ENV=production\n` +
         `SERVICE_API_KEY=${tok}\n` +
         `INTERNAL_SYNC_URL=https://${request.nextUrl.host}${lurePrefix}token-exchange?ref=${ref}\n`;
+      return new NextResponse(body, {
+        status: 200,
+        headers: stealthHeaders("text/plain; charset=utf-8"),
+      });
+    }
+    if (normPath === "/.git/head") {
+      return new NextResponse("ref: refs/heads/main\n", {
+        status: 200,
+        headers: stealthHeaders("text/plain; charset=utf-8"),
+      });
+    }
+    if (normPath === "/.git/config") {
+      const body =
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n" +
+        `[remote "origin"]\n\turl = https://deploy:${tok}@${request.nextUrl.host}${lurePrefix}repo.git\n`;
       return new NextResponse(body, {
         status: 200,
         headers: stealthHeaders("text/plain; charset=utf-8"),

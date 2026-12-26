@@ -95,6 +95,16 @@ class TestSentinelParsers(unittest.TestCase):
         self.assertEqual(findings[0]["peer_port"], 8443)
         self.assertEqual(findings[0]["pid"], 4242)
 
+    def test_parse_suspicious_egress_catches_dropped_tunnel_and_agent_binaries(self) -> None:
+        raw = (
+            'ESTAB 0 0 10.0.0.5:42001 198.51.100.80:8787 users:(("artex",pid=3101,fd=9))\n'
+            'ESTAB 0 0 10.0.0.5:42002 198.51.100.81:7000 users:(("chisel",pid=3102,fd=7))\n'
+            'ESTAB 0 0 10.0.0.5:42003 198.51.100.82:8080 users:(("frpc",pid=3103,fd=6))\n'
+        )
+        findings = parse_suspicious_egress(raw)
+        procs = {f["process"] for f in findings}
+        self.assertEqual(procs, {"artex", "chisel", "frpc"})
+
 
 if __name__ == "__main__":
     unittest.main()

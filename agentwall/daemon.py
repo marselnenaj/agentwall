@@ -39,21 +39,37 @@ from .alerts import (
 )
 
 __all__ = [
+    "AGENT_UA_BURST_THRESHOLD",
     "AgentWallConfig",
     "AgentWallEngine",
     "AgentWallServer",
+    "BAN_DURATION_AGENT_UA_SEC",
     "BAN_DURATION_AUTH_BURST_SEC",
     "BAN_DURATION_CANARY_SEC",
+    "BAN_DURATION_CANARY_SWEEP_SEC",
     "BAN_DURATION_ENTROPY_SEC",
     "BAN_DURATION_EXPLOIT_SEC",
+    "BAN_DURATION_HOST_FANOUT_SEC",
+    "BAN_DURATION_MULTI_STAGE_SEC",
     "BAN_DURATION_SUBNET_SEC",
+    "CANARY_PROFILES",
+    "CANARY_PROBE_BAN_THRESHOLD",
     "DEFAULT_CANARY_PATHS",
     "DEFAULT_CANARY_PREFIX",
+    "DEFAULT_CANARY_PROFILE",
     "DEFAULT_CANARY_SECONDARY_PREFIX",
     "DEFAULT_LURE_PREFIX",
+    "HOST_FANOUT_THRESHOLD",
     "HashChainedAuditLog",
     "MAX_CONNECTIONS",
     "MAX_TARPIT_SLOTS",
+    "MULTI_STAGE_AUTH_THRESHOLD",
+    "MULTI_STAGE_ENUM_THRESHOLD",
+    "POLICY_VERSION",
+    "SPARSE_CANARY_BUNDLES",
+    "VALID_CANARY_PROFILES",
+    "detect_agent_ua_signals",
+    "detect_exploit_signals",
     "is_loopback_host",
     "is_protected_ip",
     "normalize_ip",
@@ -63,6 +79,8 @@ __all__ = [
 ]
 
 LOG = logging.getLogger("agentwall.daemon")
+
+POLICY_VERSION = "2026.12.1"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8899
@@ -77,6 +95,10 @@ BAN_DURATION_ENTROPY_SEC = 24 * 3600       # 24 hours
 BAN_DURATION_AUTH_BURST_SEC = 6 * 3600     # 6 hours
 BAN_DURATION_EXPLOIT_SEC = 24 * 3600       # 24 hours
 BAN_DURATION_SUBNET_SEC = 6 * 3600         # 6 hours
+BAN_DURATION_MULTI_STAGE_SEC = 24 * 3600   # 24 hours
+BAN_DURATION_CANARY_SWEEP_SEC = 24 * 3600  # 24 hours
+BAN_DURATION_AGENT_UA_SEC = 24 * 3600      # 24 hours
+BAN_DURATION_HOST_FANOUT_SEC = 12 * 3600   # 12 hours
 
 WINDOW_SEC = 60.0
 SLOW_WINDOW_SEC = 600.0
@@ -87,6 +109,11 @@ EXPLOIT_HIT_POINTS = 5
 EXPLOIT_BAN_POINTS = 10
 SUBNET_RECON_THRESHOLD = 40
 SUBNET_MIN_DISTINCT_IPS = 4
+MULTI_STAGE_ENUM_THRESHOLD = 5
+MULTI_STAGE_AUTH_THRESHOLD = 3
+CANARY_PROBE_BAN_THRESHOLD = 4
+HOST_FANOUT_THRESHOLD = 12
+AGENT_UA_BURST_THRESHOLD = 3
 
 MAX_HEADER_BYTES = 16384
 MAX_BODY_BYTES = 65536
@@ -104,6 +131,7 @@ ALERT_WORKERS = 2
 
 DEFAULT_CANARY_PREFIX = "ak_live_"
 DEFAULT_CANARY_SECONDARY_PREFIX = "sk_live_"
+DEFAULT_CANARY_PROFILE = "all"
 DEFAULT_LURE_PREFIX = "/_ops/v2/"
 TOKEN_SALT_HEX_LEN = 8
 TOKEN_TAG_HEX_LEN = 24
@@ -126,7 +154,7 @@ DEFAULT_CANARY_PATHS: frozenset[str] = frozenset(
         "/.env.local",
         "/.env.production",
         "/.git/config",
-        "/.git/HEAD",
+        "/.git/head",
         "/.aws/credentials",
         "/actuator/env",
         "/actuator/heapdump",
@@ -142,24 +170,122 @@ DEFAULT_CANARY_PATHS: frozenset[str] = frozenset(
     }
 )
 
+# Anti-honeypot-detection stack profiles: expose at most ONE sensitive artifact family
+# per host so automated honeypot classifiers (which flag "kitchen-sink" targets serving
+# .env + .git + .sql + wp-login + actuator simultaneously) stay below their alert cutoff.
+# Inactive canary paths return realistic 404 Not Found while still feeding behavioral recon.
+CANARY_PROFILES: dict[str, frozenset[str]] = {
+    "all": DEFAULT_CANARY_PATHS,
+    "node": frozenset({"/.env", "/swagger-internal.json", "/api/debug/config"}),
+    "python": frozenset({"/.env", "/swagger-internal.json", "/api/debug/config"}),
+    "go": frozenset({"/.env", "/swagger-internal.json", "/api/debug/config"}),
+    "java": frozenset({"/actuator/env", "/actuator/heapdump", "/swagger-internal.json"}),
+    "php": frozenset({"/.env", "/wp-login.php", "/xmlrpc.php", "/phpinfo.php"}),
+    "ops": frozenset({"/swagger-internal.json", "/api/debug/config"}),
+}
+
+# Deterministic per-host stealth bundles used by canary_profile="sparse".
+# Every bundle exposes at most ONE sensitive artifact family (credential OR source OR backup OR ops).
+SPARSE_CANARY_BUNDLES: tuple[frozenset[str], ...] = (
+    frozenset({"/.env", "/swagger-internal.json"}),
+    frozenset({"/.git/head", "/.git/config", "/swagger-internal.json"}),
+    frozenset({"/backup.sql", "/api/debug/config"}),
+    frozenset({"/api/debug/config", "/swagger-internal.json", "/actuator/env"}),
+)
+
+VALID_CANARY_PROFILES: frozenset[str] = frozenset(CANARY_PROFILES.keys()) | {"sparse"}
+
 BASE_SUSPICIOUS_METHODS: frozenset[str] = frozenset({"TRACE", "CONNECT", "TRACK", "DEBUG"})
 WEBDAV_METHODS: frozenset[str] = frozenset({"PROPFIND", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK"})
 
 EXPLOIT_PATTERNS: tuple[str, ...] = (
     "../",
+    "..\\",
     "%2e%2e",
     "${jndi:",
+    "${env:",
+    "{{7*7}}",
+    "${7*7}",
+    "__class__.__mro__",
+    "__subclasses__",
     "union select",
+    "union all select",
+    "information_schema",
     "<script",
     "/etc/passwd",
     "/etc/shadow",
     "/proc/self/environ",
+    "/proc/self/cmdline",
+    "win.ini",
+    "169.254.169.254",
+    "metadata.google.internal",
+    "100.100.100.200",  # Alibaba Cloud IMDS  # leak-guard:allow
     "php://",
     "expect://",
     "data://text/html",
     "file:///etc/",
+    "<!entity",
+    "$(whoami)",
+    "`whoami`",
     "waitfor delay",
+    "pg_sleep(",
+    "extractvalue(",
+    "benchmark(",
     "sleep(",
+)
+
+# High-confidence injection markers checked inside bounded request headers (Log4Shell, SSTI, SSRF, XXE).
+HEADER_EXPLOIT_PATTERNS: tuple[str, ...] = (
+    "${jndi:",
+    "${env:",
+    "{{7*7}}",
+    "__class__.__mro__",
+    "__subclasses__",
+    "169.254.169.254",
+    "metadata.google.internal",
+    "/etc/passwd",
+    "<!entity",
+    "$(whoami)",
+)
+
+HEADER_EXPLOIT_FIELDS: tuple[str, ...] = (
+    "user-agent",
+    "referer",
+    "origin",
+    "x-api-version",
+    "x-forwarded-for",
+)
+
+# Strictly unambiguous offensive autonomous agent / vulnerability scanner User-Agent markers.
+# Never includes standard browsers, curl, HTTP SDKs, or legitimate search/AI crawlers.
+EXCLUSIVE_AGENT_UA_PREFIXES: tuple[str, ...] = (
+    "artex-enrich/",
+    "norma/",
+)
+
+OFFENSIVE_AGENT_UA_TOKENS: tuple[str, ...] = (
+    "artex-enrich/",
+    "norma/",
+    "cyberstrike",
+    "sqlmap",
+    "nuclei",
+    "nikto",
+    "ffuf",
+    "gobuster",
+    "feroxbuster",
+    "dirsearch",
+    "wpscan",
+    "dalfox",
+    "acunetix",
+    "masscan",
+    "zgrab",
+    "jaeles",
+    "hydra",
+    "nessus",
+    "openvas",
+    "havij",
+    "commix",
+    "xsstrike",
 )
 
 ERROR_ENTROPY_STATUSES: frozenset[int] = frozenset({400, 401, 403, 404, 405})
@@ -286,10 +412,39 @@ def normalize_lure_prefix(raw: str | None) -> str:
     return val
 
 
+def detect_agent_ua_signals(headers: dict[str, str] | None) -> tuple[list[str], bool]:
+    """Detect unambiguous offensive autonomous agent / scanner User-Agent fingerprints.
+
+    Returns (signal_ids, is_exclusive_agent_ua). Never flags normal browsers, curl,
+    standard HTTP SDKs, or legitimate crawlers.
+    """
+    if not headers:
+        return [], False
+    ua_raw = str(headers.get("user-agent") or "")[:256].strip().lower()
+    if not ua_raw:
+        return [], False
+    signals: list[str] = []
+    exclusive = False
+    for pref in EXCLUSIVE_AGENT_UA_PREFIXES:
+        if ua_raw.startswith(pref):
+            exclusive = True
+            break
+    for tok in OFFENSIVE_AGENT_UA_TOKENS:
+        if tok in ua_raw:
+            signals.append(f"ua:{tok}")
+            if len(signals) >= 3:
+                break
+    return signals, exclusive
+
+
 def detect_exploit_signals(
-    method: str, raw_target: str, *, allow_webdav: bool = False
+    method: str,
+    raw_target: str,
+    headers: dict[str, str] | None = None,
+    *,
+    allow_webdav: bool = False,
 ) -> list[str]:
-    """Return list of exploit / suspicious method signal names triggered by a request."""
+    """Return list of exploit / suspicious method / header-injection signal names."""
     signals: list[str] = []
     m = (method or "GET").upper()
     suspicious = BASE_SUSPICIOUS_METHODS if allow_webdav else (BASE_SUSPICIOUS_METHODS | WEBDAV_METHODS)
@@ -305,7 +460,34 @@ def detect_exploit_signals(
         if any(pattern in c for c in candidates):
             signals.append(f"pattern:{pattern}")
 
+    if headers:
+        seen_hdr_pats: set[str] = set()
+        for field in HEADER_EXPLOIT_FIELDS:
+            val = headers.get(field)
+            if not val:
+                continue
+            low = str(val)[:512].lower()
+            for pat in HEADER_EXPLOIT_PATTERNS:
+                if pat not in seen_hdr_pats and pat in low:
+                    seen_hdr_pats.add(pat)
+                    signals.append(f"hdr:{field}:{pat}")
+
     return signals
+
+
+def _normalize_host_key(raw_host: str | None) -> str:
+    if not raw_host:
+        return ""
+    h = str(raw_host).strip().lower()[:128]
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        h = h[1:end] if end != -1 else h
+    elif ":" in h:
+        h = h.split(":", 1)[0]
+    h = re.sub(r"[^a-z0-9._-]", "", h)
+    return h[:128]
 
 
 def normalize_error_path(raw_target: str) -> str:
@@ -350,10 +532,11 @@ class AgentWallConfig:
     # Configurable stealth deception parameters
     canary_prefix: str = DEFAULT_CANARY_PREFIX
     canary_secondary_prefix: str = DEFAULT_CANARY_SECONDARY_PREFIX
+    canary_profile: str = DEFAULT_CANARY_PROFILE
     lure_prefix: str = DEFAULT_LURE_PREFIX
     lure_prefix_previous: str = ""
     extra_canary_paths: frozenset[str] = frozenset()
-    # Configurable multi-window & distributed behavioral thresholds
+    # Configurable multi-window, multi-stage & distributed behavioral thresholds
     window_sec: float = WINDOW_SEC
     slow_window_sec: float = SLOW_WINDOW_SEC
     entropy_threshold: int = ENTROPY_THRESHOLD
@@ -362,6 +545,12 @@ class AgentWallConfig:
     exploit_ban_points: int = EXPLOIT_BAN_POINTS
     subnet_recon_threshold: int = SUBNET_RECON_THRESHOLD
     subnet_min_distinct_ips: int = SUBNET_MIN_DISTINCT_IPS
+    multi_stage_enum_threshold: int = MULTI_STAGE_ENUM_THRESHOLD
+    multi_stage_auth_threshold: int = MULTI_STAGE_AUTH_THRESHOLD
+    canary_probe_ban_threshold: int = CANARY_PROBE_BAN_THRESHOLD
+    host_fanout_threshold: int = HOST_FANOUT_THRESHOLD
+    agent_ua_burst_threshold: int = AGENT_UA_BURST_THRESHOLD
+    strict_agent_ua_ban: bool = False
     threshold_jitter: int = 0
     audit_log_path: str | None = None
     audit_max_bytes: int = MAX_AUDIT_LOG_BYTES
@@ -385,6 +574,12 @@ class AgentWallConfig:
             raise ValueError(
                 f"Invalid canary_secondary_prefix {self.canary_secondary_prefix!r} (expected e.g. 'sk_live_')"
             )
+        prof = (self.canary_profile or DEFAULT_CANARY_PROFILE).strip().lower()
+        if prof not in VALID_CANARY_PROFILES:
+            raise ValueError(
+                f"Invalid canary_profile {self.canary_profile!r} (expected one of {sorted(VALID_CANARY_PROFILES)})"
+            )
+        self.canary_profile = prof
         self.lure_prefix = normalize_lure_prefix(self.lure_prefix)
         if self.lure_prefix_previous:
             self.lure_prefix_previous = normalize_lure_prefix(self.lure_prefix_previous)
@@ -585,13 +780,29 @@ class HashChainedAuditLog:
 
 
 class _IPWindowState:
-    __slots__ = ("error_paths", "slow_error_paths", "auth_hits", "exploit_hits", "last_seen")
+    __slots__ = (
+        "error_paths",
+        "slow_error_paths",
+        "auth_hits",
+        "slow_auth_hits",
+        "exploit_hits",
+        "slow_exploit_hits",
+        "canary_probes",
+        "agent_ua_hits",
+        "recon_hosts",
+        "last_seen",
+    )
 
     def __init__(self) -> None:
         self.error_paths: dict[str, float] = {}
         self.slow_error_paths: dict[str, float] = {}
-        self.auth_hits: collections.deque[float] = collections.deque()
-        self.exploit_hits: collections.deque[tuple[float, int]] = collections.deque()
+        self.auth_hits: collections.deque[float] = collections.deque(maxlen=256)
+        self.slow_auth_hits: collections.deque[float] = collections.deque(maxlen=256)
+        self.exploit_hits: collections.deque[tuple[float, int]] = collections.deque(maxlen=64)
+        self.slow_exploit_hits: collections.deque[tuple[float, str]] = collections.deque(maxlen=64)
+        self.canary_probes: dict[str, float] = {}
+        self.agent_ua_hits: collections.deque[tuple[float, str, bool]] = collections.deque(maxlen=64)
+        self.recon_hosts: dict[str, float] = {}
         self.last_seen: float = 0.0
 
     def prune(self, now: float, window_sec: float, slow_window_sec: float) -> None:
@@ -603,8 +814,18 @@ class _IPWindowState:
             self.slow_error_paths = {p: t for p, t in self.slow_error_paths.items() if t >= slow_cutoff}
         while self.auth_hits and self.auth_hits[0] < cutoff:
             self.auth_hits.popleft()
+        while self.slow_auth_hits and self.slow_auth_hits[0] < slow_cutoff:
+            self.slow_auth_hits.popleft()
         while self.exploit_hits and self.exploit_hits[0][0] < cutoff:
             self.exploit_hits.popleft()
+        while self.slow_exploit_hits and self.slow_exploit_hits[0][0] < slow_cutoff:
+            self.slow_exploit_hits.popleft()
+        if self.canary_probes:
+            self.canary_probes = {p: t for p, t in self.canary_probes.items() if t >= slow_cutoff}
+        while self.agent_ua_hits and self.agent_ua_hits[0][0] < slow_cutoff:
+            self.agent_ua_hits.popleft()
+        if self.recon_hosts:
+            self.recon_hosts = {h: t for h, t in self.recon_hosts.items() if t >= slow_cutoff}
 
     def record_error_path(self, norm_path: str, now: float, max_entries: int = MAX_ERROR_PATHS_PER_IP) -> None:
         self.error_paths[norm_path] = now
@@ -615,6 +836,20 @@ class _IPWindowState:
         if len(self.slow_error_paths) > max_entries:
             oldest_s = min(self.slow_error_paths, key=self.slow_error_paths.__getitem__)
             self.slow_error_paths.pop(oldest_s, None)
+
+    def record_canary_probe(self, clean_path: str, now: float, max_entries: int = 64) -> None:
+        self.canary_probes[clean_path] = now
+        if len(self.canary_probes) > max_entries:
+            oldest = min(self.canary_probes, key=self.canary_probes.__getitem__)
+            self.canary_probes.pop(oldest, None)
+
+    def record_recon_host(self, host_key: str, now: float, max_entries: int = 64) -> None:
+        if not host_key:
+            return
+        self.recon_hosts[host_key] = now
+        if len(self.recon_hosts) > max_entries:
+            oldest = min(self.recon_hosts, key=self.recon_hosts.__getitem__)
+            self.recon_hosts.pop(oldest, None)
 
 
 class _SubnetWindowState:
@@ -657,6 +892,7 @@ class AgentWallEngine:
         self._k_canary_salt = _hkdf_sha256(self.hmac_secret, b"agentwall:v3:canary-salt")
         self._k_token_db = _hkdf_sha256(self.hmac_secret, b"agentwall:v3:token-db")
         self._k_jitter = _hkdf_sha256(self.hmac_secret, b"agentwall:v3:threshold-jitter")
+        self._k_decoy_select = _hkdf_sha256(self.hmac_secret, b"agentwall:v3:decoy-select")
         self._k_blinding = secrets.token_bytes(32)
         self._dummy_secret = secrets.token_bytes(32)
         self.alerts = alerts or AlertDispatcher()
@@ -809,6 +1045,29 @@ class AgentWallEngine:
         clean = self._normalize_match_path(path)
         return clean in self.canary_paths or self.is_lure_path(clean)
 
+    def active_decoy_paths_for_host(self, host: str = "") -> frozenset[str]:
+        """Return the active decoy paths served with 200 OK for a given host/profile.
+
+        In 'sparse' mode, deterministically selects ONE realistic artifact bundle per host
+        via HKDF-derived HMAC so automated honeypot classifiers never see conflicting
+        artifact categories (e.g. .env + .git + .sql + wp-login) on the same server.
+        """
+        prof = self.config.canary_profile
+        if prof == "sparse":
+            host_key = _normalize_host_key(host) or "default"
+            digest = hmac.new(
+                self._k_decoy_select,
+                f"decoy-bundle:{host_key}".encode("utf-8"),
+                hashlib.sha256,
+            ).digest()
+            bundle = SPARSE_CANARY_BUNDLES[digest[0] % len(SPARSE_CANARY_BUNDLES)]
+            return bundle | self.config.extra_canary_paths
+        return CANARY_PROFILES[prof] | self.config.extra_canary_paths
+
+    def is_active_decoy_path(self, path: str, host: str = "") -> bool:
+        clean = self._normalize_match_path(path)
+        return clean in self.active_decoy_paths_for_host(host)
+
     # -- Auth helper (zero-downtime dual-token rotation) --------------------
 
     def verify_internal_token(self, presented: str | None) -> bool:
@@ -947,7 +1206,15 @@ class AgentWallEngine:
     def render_canary_decoy(
         self, ip: str, path: str, host: str = "api.internal.local"
     ) -> tuple[int, str, str]:
-        """Generate a realistic decoy response containing stealth self-verifying honeytokens."""
+        """Generate a realistic decoy response containing stealth self-verifying honeytokens.
+
+        Under sparse/stack canary profiles, inactive canary paths return a realistic 404
+        without minting tokens, defeating multi-artifact honeypot classifiers.
+        """
+        clean = self._normalize_match_path(path)
+        if not self.is_active_decoy_path(clean, host=host):
+            return 404, "text/plain; charset=utf-8", "Not Found\n"
+
         p_tok = self.mint_canary_token(ip, self.config.canary_prefix)
         s_tok = self.mint_canary_token(ip, self.config.canary_secondary_prefix)
         self.record_canary_issuance(ip, path, [p_tok, s_tok])
@@ -955,7 +1222,6 @@ class AgentWallEngine:
         safe_host = re.sub(r"[^a-zA-Z0-9.:-]", "", host) or "api.internal.local"
         ref = p_tok[-8:]
         lure = self.lure_prefix
-        clean = self._normalize_match_path(path)
 
         if clean in {"/.env", "/.env.local", "/.env.production"}:
             body = (
@@ -1141,10 +1407,12 @@ class AgentWallEngine:
         duration_sec: int,
         severity: str = "HIGH",
         meta: dict[str, Any] | None = None,
+        signals: list[str] | None = None,
         now: float | None = None,
         dispatch_alert: bool = True,
     ) -> dict[str, Any]:
         canon = normalize_ip(ip)
+        clean_signals = [str(s)[:128] for s in (signals or [])][:16]
         if not canon or is_protected_ip(canon, self.config.allowlist_cidrs):
             return {
                 "banned": False,
@@ -1153,11 +1421,16 @@ class AgentWallEngine:
                 "rule": rule,
                 "reason": "protected_ip",
                 "expires_at": None,
+                "signals": clean_signals,
+                "policy_version": POLICY_VERSION,
             }
 
         ts = time.time() if now is None else now
         expires_at = ts + duration_sec
-        meta_payload = meta or {}
+        meta_payload = dict(meta or {})
+        if clean_signals and "signals" not in meta_payload:
+            meta_payload["signals"] = clean_signals
+        meta_payload.setdefault("policy_version", POLICY_VERSION)
 
         existing = self._active_bans.get(canon)
         hits = 1
@@ -1211,6 +1484,8 @@ class AgentWallEngine:
                     "rule": rule,
                     "severity": severity,
                     "duration_sec": duration_sec,
+                    "policy_version": POLICY_VERSION,
+                    "signals": clean_signals,
                     "meta": meta_payload,
                 }
             )
@@ -1222,6 +1497,8 @@ class AgentWallEngine:
             "rule": rule,
             "reason": reason,
             "expires_at": expires_at,
+            "signals": clean_signals,
+            "policy_version": POLICY_VERSION,
         }
 
         if dispatch_alert:
@@ -1311,6 +1588,79 @@ class AgentWallEngine:
         state.prune(now, self.config.window_sec)
         return state
 
+    def _evaluate_multi_stage(
+        self,
+        *,
+        canon: str,
+        state: _IPWindowState,
+        ts: float,
+    ) -> dict[str, Any] | None:
+        """Correlate corroborated multi-stage autonomous attack behavior across the slow window.
+
+        Single noisy signals never fire here; bans require independent corroboration across
+        distinct stages (enumeration + auth probing + exploit/canary/offensive-agent UA).
+        """
+        enum_cnt = len(state.slow_error_paths)
+        auth_cnt = len(state.slow_auth_hits)
+        exploit_cnt = len(state.slow_exploit_hits)
+        canary_cnt = len(state.canary_probes)
+        ua_cnt = len(state.agent_ua_hits)
+
+        has_enum = enum_cnt >= self.config.multi_stage_enum_threshold
+        has_low_enum = enum_cnt >= 3
+        has_auth = auth_cnt >= self.config.multi_stage_auth_threshold
+        has_low_auth = auth_cnt >= 2
+        has_exploit = exploit_cnt >= 1
+        has_canary = canary_cnt >= 1
+        has_canary_multi = canary_cnt >= 2
+        has_agent_ua = ua_cnt >= 1
+
+        triggered_pattern = ""
+        if has_enum and has_auth and has_exploit:
+            triggered_pattern = "enum+auth+exploit"
+        elif has_exploit and has_canary and (has_enum or has_auth or has_canary_multi):
+            triggered_pattern = "exploit+canary+recon"
+        elif has_agent_ua and (has_exploit or has_canary or has_low_enum or has_low_auth):
+            triggered_pattern = "agent_ua+active_probe"
+        elif has_canary_multi and has_enum and has_auth:
+            triggered_pattern = "canary+enum+auth"
+
+        if not triggered_pattern:
+            return None
+
+        sigs: list[str] = [f"kill_chain:{triggered_pattern}"]
+        if enum_cnt:
+            sigs.append(f"stage:enum({enum_cnt})")
+        if auth_cnt:
+            sigs.append(f"stage:auth({auth_cnt})")
+        if exploit_cnt:
+            sigs.append(f"stage:exploit({state.slow_exploit_hits[-1][1]})")
+        if canary_cnt:
+            sigs.append(f"stage:canary_probe({canary_cnt})")
+        if ua_cnt:
+            sigs.append(f"stage:{state.agent_ua_hits[-1][1]}")
+
+        return self.ban_ip(
+            ip=canon,
+            rule="behavioral_multi_stage",
+            reason=(
+                f"Corroborated multi-stage autonomous attack ({triggered_pattern}: "
+                f"enum={enum_cnt}, auth={auth_cnt}, exploit={exploit_cnt}, canary={canary_cnt}, ua={ua_cnt})"
+            ),
+            duration_sec=BAN_DURATION_MULTI_STAGE_SEC,
+            severity="HIGH",
+            signals=sigs,
+            meta={
+                "pattern": triggered_pattern,
+                "enum_paths": enum_cnt,
+                "auth_failures": auth_cnt,
+                "exploit_hits": exploit_cnt,
+                "canary_probes": canary_cnt,
+                "agent_ua_hits": ua_cnt,
+            },
+            now=ts,
+        )
+
     def evaluate_request(
         self,
         *,
@@ -1328,7 +1678,14 @@ class AgentWallEngine:
         ts = time.time() if now is None else now
         canon = normalize_ip(ip)
         if not canon:
-            return {"banned": False, "protected": True, "rule": None, "expires_at": None}
+            return {
+                "banned": False,
+                "protected": True,
+                "rule": None,
+                "expires_at": None,
+                "signals": [],
+                "policy_version": POLICY_VERSION,
+            }
 
         existing = self.is_banned(canon, now=ts)
         if existing:
@@ -1338,6 +1695,8 @@ class AgentWallEngine:
                 "rule": existing["rule"],
                 "reason": existing["reason"],
                 "expires_at": existing["expires_at"],
+                "signals": list(existing.get("meta", {}).get("signals", [])),
+                "policy_version": POLICY_VERSION,
             }
 
         hdrs = {k.lower(): str(v) for k, v in (headers or {}).items()}
@@ -1377,6 +1736,8 @@ class AgentWallEngine:
                     "protected": False,
                     "rule": "cross_site_trap_guard",
                     "expires_at": None,
+                    "signals": ["cross_site:url_honeytoken"],
+                    "policy_version": POLICY_VERSION,
                 }
             token = tokens[0]
             issuer = self.lookup_canary_issuer(token)
@@ -1385,15 +1746,19 @@ class AgentWallEngine:
                 "path": normalize_error_path(path),
                 "verified_issuer": issuer is not None,
             }
+            tok_signals = ["honeytoken:hmac_verified"]
             if issuer:
                 meta["origin_ip"] = issuer["source_ip"]
                 meta["origin_path"] = issuer["path"]
+                if issuer["source_ip"] != canon:
+                    tok_signals.append("honeytoken:cross_ip_reuse")
             res = self.ban_ip(
                 ip=canon,
                 rule="honeytoken_reuse",
                 reason="HMAC-verified honeytoken presented on live endpoint",
                 duration_sec=BAN_DURATION_CANARY_SEC,
                 severity="URGENT",
+                signals=tok_signals,
                 meta=meta,
                 now=ts,
             )
@@ -1404,6 +1769,7 @@ class AgentWallEngine:
                     reason=f"Honeytoken harvested by this IP was reused by {canon}",
                     duration_sec=BAN_DURATION_CANARY_SEC,
                     severity="URGENT",
+                    signals=["honeytoken:origin_attribution"],
                     meta={"reused_by": canon, "origin_path": issuer["path"]},
                     now=ts,
                 )
@@ -1418,6 +1784,8 @@ class AgentWallEngine:
                     "protected": False,
                     "rule": "cross_site_trap_guard",
                     "expires_at": None,
+                    "signals": ["cross_site:lure_path"],
+                    "policy_version": POLICY_VERSION,
                 }
             return self.ban_ip(
                 ip=canon,
@@ -1425,18 +1793,80 @@ class AgentWallEngine:
                 reason=f"Followed synthetic lure URL {normalize_error_path(path)}",
                 duration_sec=BAN_DURATION_CANARY_SEC,
                 severity="URGENT",
+                signals=["lure:followed"],
                 meta={"path": normalize_error_path(path)},
                 now=ts,
             )
 
         if is_protected_ip(canon, self.config.allowlist_cidrs):
-            return {"banned": False, "protected": True, "rule": None, "expires_at": None}
+            return {
+                "banned": False,
+                "protected": True,
+                "rule": None,
+                "expires_at": None,
+                "signals": [],
+                "policy_version": POLICY_VERSION,
+            }
 
         state = self._get_window(canon, ts)
+        clean_path = self._normalize_match_path(path)
+        is_dead_canary_probe = clean_path in self.canary_paths
+        ua_signals, is_exclusive_ua = detect_agent_ua_signals(hdrs)
+        host_key = _normalize_host_key(hdrs.get("x-forwarded-host") or hdrs.get("host"))
 
-        # 3. Exploit Payload & Suspicious Method Scoring (unconditional; cross-site GET/HEAD blocks 403 without banning)
+        # 2b. Sensitive Canary Path Sweep Tracking (even when inactive decoys return 404)
+        if is_dead_canary_probe and not cross_site_get_head:
+            state.record_canary_probe(clean_path, ts)
+            if len(state.canary_probes) >= self.config.canary_probe_ban_threshold:
+                return self.ban_ip(
+                    ip=canon,
+                    rule="behavioral_canary_sweep",
+                    reason=(
+                        f"Probed {len(state.canary_probes)} distinct sensitive canary paths "
+                        f"in {int(self.config.slow_window_sec)}s"
+                    ),
+                    duration_sec=BAN_DURATION_CANARY_SWEEP_SEC,
+                    severity="HIGH",
+                    signals=[f"canary_sweep:{len(state.canary_probes)}", *[f"canary:{p}" for p in sorted(state.canary_probes)[:5]]],
+                    meta={"canary_paths": sorted(state.canary_probes)[:10]},
+                    now=ts,
+                )
+
+        # 2c. Known Autonomous Offensive Agent / Scanner User-Agent Intelligence
+        if ua_signals and not cross_site_get_head:
+            state.agent_ua_hits.append((ts, ua_signals[0], is_exclusive_ua))
+            if self.config.strict_agent_ua_ban:
+                return self.ban_ip(
+                    ip=canon,
+                    rule="agent_ua_signature",
+                    reason=f"Offensive agent/scanner User-Agent detected ({ua_signals[0]})",
+                    duration_sec=BAN_DURATION_AGENT_UA_SEC,
+                    severity="HIGH",
+                    signals=ua_signals,
+                    meta={"ua_signals": ua_signals},
+                    now=ts,
+                )
+            if is_exclusive_ua:
+                cutoff_fast = ts - self.config.window_sec
+                fast_excl = sum(1 for t_hit, _, excl in state.agent_ua_hits if excl and t_hit >= cutoff_fast)
+                if fast_excl >= self.config.agent_ua_burst_threshold:
+                    return self.ban_ip(
+                        ip=canon,
+                        rule="agent_ua_burst",
+                        reason=(
+                            f"Autonomous agent probe burst ({ua_signals[0]}: "
+                            f"{fast_excl} hits in {int(self.config.window_sec)}s)"
+                        ),
+                        duration_sec=BAN_DURATION_AGENT_UA_SEC,
+                        severity="HIGH",
+                        signals=[ua_signals[0], f"ua_burst:{fast_excl}"],
+                        meta={"ua_signal": ua_signals[0], "hits_window": fast_excl},
+                        now=ts,
+                    )
+
+        # 3. Exploit Payload, Header Injection & Suspicious Method Scoring
         signals = detect_exploit_signals(
-            method, path, allow_webdav=self.config.allow_webdav_methods
+            method, path, headers=hdrs, allow_webdav=self.config.allow_webdav_methods
         )
         if signals:
             if cross_site_get_head:
@@ -1446,8 +1876,11 @@ class AgentWallEngine:
                     "protected": False,
                     "rule": "cross_site_exploit_guard",
                     "expires_at": None,
+                    "signals": signals[:5],
+                    "policy_version": POLICY_VERSION,
                 }
             state.exploit_hits.append((ts, EXPLOIT_HIT_POINTS))
+            state.slow_exploit_hits.append((ts, signals[0]))
             total_pts = sum(pts for _, pts in state.exploit_hits)
             if total_pts >= self.config.exploit_ban_points:
                 return self.ban_ip(
@@ -1456,6 +1889,7 @@ class AgentWallEngine:
                     reason=f"Exploit/suspicious request score reached {total_pts} pts ({','.join(signals[:3])})",
                     duration_sec=BAN_DURATION_EXPLOIT_SEC,
                     severity="HIGH",
+                    signals=signals[:5],
                     meta={"points": total_pts, "signals": signals[:5]},
                     now=ts,
                 )
@@ -1463,6 +1897,7 @@ class AgentWallEngine:
         # 4. Auth Bruteforce Burst
         if status in AUTH_BURST_STATUSES:
             state.auth_hits.append(ts)
+            state.slow_auth_hits.append(ts)
             auth_limit = self._effective_threshold(
                 canon, "auth", self.config.auth_burst_threshold, ts
             )
@@ -1473,6 +1908,7 @@ class AgentWallEngine:
                     reason=f"{len(state.auth_hits)} auth failures (401/403) in {int(self.config.window_sec)}s",
                     duration_sec=BAN_DURATION_AUTH_BURST_SEC,
                     severity="HIGH",
+                    signals=[f"auth_burst:{len(state.auth_hits)}"],
                     meta={"auth_failures_window": len(state.auth_hits)},
                     now=ts,
                 )
@@ -1498,6 +1934,7 @@ class AgentWallEngine:
                     reason=f"{fast_count} distinct error paths in {int(self.config.window_sec)}s",
                     duration_sec=BAN_DURATION_ENTROPY_SEC,
                     severity="HIGH",
+                    signals=[f"error_entropy_fast:{fast_count}"],
                     meta={"distinct_error_paths_fast": fast_count},
                     now=ts,
                 )
@@ -1513,6 +1950,7 @@ class AgentWallEngine:
                     reason=f"{slow_count} distinct error paths in {int(self.config.slow_window_sec)}s (slow-and-low recon)",
                     duration_sec=BAN_DURATION_ENTROPY_SEC,
                     severity="HIGH",
+                    signals=[f"error_entropy_slow:{slow_count}"],
                     meta={"distinct_error_paths_slow": slow_count},
                     now=ts,
                 )
@@ -1536,6 +1974,7 @@ class AgentWallEngine:
                         ),
                         duration_sec=BAN_DURATION_SUBNET_SEC,
                         severity="HIGH",
+                        signals=[f"subnet_recon:{subnet}", f"subnet_ips:{len(sub_ips)}", f"subnet_paths:{len(sub_paths)}"],
                         meta={
                             "subnet": subnet,
                             "distinct_ips": len(sub_ips),
@@ -1551,13 +1990,47 @@ class AgentWallEngine:
                                 reason=f"Participated in distributed recon from {subnet}",
                                 duration_sec=BAN_DURATION_SUBNET_SEC,
                                 severity="HIGH",
+                                signals=[f"subnet_peer:{subnet}"],
                                 meta={"subnet": subnet, "trigger_ip": canon},
                                 now=ts,
                                 dispatch_alert=False,
                             )
                     return res
 
-        return {"banned": False, "protected": False, "rule": None, "expires_at": None}
+        # 6. Multi-Vhost Enrichment Fan-Out Detection (1 IP scanning many distinct target hosts)
+        if host_key and not cross_site_get_head and (
+            status in ERROR_ENTROPY_STATUSES or is_dead_canary_probe or bool(ua_signals)
+        ):
+            state.record_recon_host(host_key, ts)
+            if len(state.recon_hosts) >= self.config.host_fanout_threshold:
+                return self.ban_ip(
+                    ip=canon,
+                    rule="behavioral_host_fanout",
+                    reason=(
+                        f"Multi-host recon fan-out: probed {len(state.recon_hosts)} distinct hosts "
+                        f"in {int(self.config.slow_window_sec)}s"
+                    ),
+                    duration_sec=BAN_DURATION_HOST_FANOUT_SEC,
+                    severity="HIGH",
+                    signals=[f"host_fanout:{len(state.recon_hosts)}"],
+                    meta={"distinct_hosts": len(state.recon_hosts)},
+                    now=ts,
+                )
+
+        # 7. Multi-Stage Autonomous Kill-Chain Correlator (600s window)
+        if not cross_site_get_head:
+            ms_res = self._evaluate_multi_stage(canon=canon, state=state, ts=ts)
+            if ms_res is not None:
+                return ms_res
+
+        return {
+            "banned": False,
+            "protected": False,
+            "rule": None,
+            "expires_at": None,
+            "signals": [],
+            "policy_version": POLICY_VERSION,
+        }
 
 
 class AgentWallServer:
@@ -2080,11 +2553,19 @@ class AgentWallServer:
             for ev in events[:100]:
                 if not isinstance(ev, dict):
                     continue
-                ev_hdrs = dict(ev.get("headers")) if isinstance(ev.get("headers"), dict) else {}
+                raw_ev_hdrs = ev.get("headers")
+                ev_hdrs = {
+                    str(k).lower(): str(v)[:512]
+                    for k, v in list(raw_ev_hdrs.items())[:16]
+                } if isinstance(raw_ev_hdrs, dict) else {}
                 if isinstance(ev.get("sec_fetch_site"), str) and "sec-fetch-site" not in ev_hdrs:
-                    ev_hdrs["sec-fetch-site"] = ev["sec_fetch_site"]
+                    ev_hdrs["sec-fetch-site"] = ev["sec_fetch_site"][:64]
                 if isinstance(ev.get("sec_fetch_dest"), str) and "sec-fetch-dest" not in ev_hdrs:
-                    ev_hdrs["sec-fetch-dest"] = ev["sec_fetch_dest"]
+                    ev_hdrs["sec-fetch-dest"] = ev["sec_fetch_dest"][:64]
+                if isinstance(ev.get("user_agent"), str) and "user-agent" not in ev_hdrs:
+                    ev_hdrs["user-agent"] = ev["user_agent"][:256]
+                if isinstance(ev.get("host"), str) and "host" not in ev_hdrs:
+                    ev_hdrs["host"] = ev["host"][:128]
                 res = self.engine.evaluate_request(
                     ip=str(ev.get("ip", "")),
                     method=str(ev.get("method", "GET")),
@@ -2181,17 +2662,36 @@ class AgentWallServer:
             return
 
         if self.engine.is_canary_path(sub_path):
+            if self.engine.is_banned(client_ip):
+                await self._send_response(
+                    writer,
+                    403,
+                    "Forbidden",
+                    '{"error":"forbidden"}',
+                    head_only=head_only,
+                )
+                return
             host_hdr = headers.get("x-forwarded-host") or headers.get("host") or "api.internal.local"
             status_code, ctype, decoy_body = self.engine.render_canary_decoy(
                 client_ip, sub_path, host=host_hdr
             )
+            # Record canary probe & behavioral telemetry (inactive sparse 404s also feed error entropy!)
+            self.engine.evaluate_request(
+                ip=client_ip,
+                method=method,
+                path=sub_target,
+                status=404 if status_code == 404 else None,
+                headers=headers,
+                headers_multi=headers_multi,
+            )
+            extra_hdrs = {"X-Robots-Tag": "noindex, nofollow"} if status_code == 200 else None
             await self._send_response(
                 writer,
                 status_code,
                 "OK" if status_code == 200 else "Not Found",
                 decoy_body,
                 content_type=ctype,
-                extra_headers={"X-Robots-Tag": "noindex, nofollow"},
+                extra_headers=extra_hdrs,
                 head_only=head_only,
             )
             return
@@ -2297,6 +2797,7 @@ def main(argv: list[str] | None = None) -> int:
         canary_secondary_prefix=os.environ.get(
             "AGENTWALL_CANARY_SECONDARY_PREFIX", DEFAULT_CANARY_SECONDARY_PREFIX
         ).strip(),
+        canary_profile=os.environ.get("AGENTWALL_CANARY_PROFILE", DEFAULT_CANARY_PROFILE).strip().lower(),
         lure_prefix=os.environ.get("AGENTWALL_LURE_PREFIX", DEFAULT_LURE_PREFIX).strip(),
         lure_prefix_previous=os.environ.get("AGENTWALL_LURE_PREFIX_PREVIOUS", "").strip(),
         extra_canary_paths=parse_extra_paths(os.environ.get("AGENTWALL_CANARY_PATHS")),
@@ -2318,6 +2819,22 @@ def main(argv: list[str] | None = None) -> int:
         subnet_min_distinct_ips=int(
             os.environ.get("AGENTWALL_SUBNET_MIN_DISTINCT_IPS", str(SUBNET_MIN_DISTINCT_IPS))
         ),
+        multi_stage_enum_threshold=int(
+            os.environ.get("AGENTWALL_MULTI_STAGE_ENUM_THRESHOLD", str(MULTI_STAGE_ENUM_THRESHOLD))
+        ),
+        multi_stage_auth_threshold=int(
+            os.environ.get("AGENTWALL_MULTI_STAGE_AUTH_THRESHOLD", str(MULTI_STAGE_AUTH_THRESHOLD))
+        ),
+        canary_probe_ban_threshold=int(
+            os.environ.get("AGENTWALL_CANARY_PROBE_BAN_THRESHOLD", str(CANARY_PROBE_BAN_THRESHOLD))
+        ),
+        host_fanout_threshold=int(
+            os.environ.get("AGENTWALL_HOST_FANOUT_THRESHOLD", str(HOST_FANOUT_THRESHOLD))
+        ),
+        agent_ua_burst_threshold=int(
+            os.environ.get("AGENTWALL_AGENT_UA_BURST_THRESHOLD", str(AGENT_UA_BURST_THRESHOLD))
+        ),
+        strict_agent_ua_ban=os.environ.get("AGENTWALL_BLOCK_KNOWN_AGENT_UAS", "0") == "1",
         threshold_jitter=int(os.environ.get("AGENTWALL_THRESHOLD_JITTER", "0")),
         audit_log_path=(os.environ.get("AGENTWALL_AUDIT_LOG", "").strip() or None),
     )

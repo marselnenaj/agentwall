@@ -89,18 +89,23 @@ sudo augenrules --load
 
 ## Core Capabilities
 
-### 1. Stealth Self-Verifying HMAC Honeytokens
-- Serves realistic decoys on dead recon paths (`/.env`, `/.git/config`, `/.aws/credentials`, `/swagger-internal.json`, `/actuator/env`, `/backup.sql`, etc.), normalized against case, double-slash (`//.env`), and URL-encoding (`/%2eenv`) bypasses.
+### 1. Anti-Honeypot-Detection Stealth HMAC Honeytokens
+- **Defeats automated honeypot classifiers (`AGENTWALL_CANARY_PROFILE=sparse`):** Modern offensive agents flag "kitchen-sink" honeypots that simultaneously return `200 OK` on `/.env`, `/.git/config`, `/backup.sql`, `/actuator/env`, and `/wp-login.php`. AgentWall's `sparse` (default in `install.sh`) and stack-specific profiles (`node`, `python`, `go`, `java`, `php`, `ops`) deterministically expose **at most one realistic artifact family per host** via HKDF-derived HMAC while returning realistic `404 Not Found` on all other dead paths (and still feeding those `404` probes into behavioral recon!).
+- Path matching normalizes case, double-slash (`//.env`), and double URL-encoding (`/%252eenv`) bypasses.
 - Mints per-IP keys formatted as `<prefix><8-hex-salt><24-hex-hmac>` (32 hex characters, zero `canary` text). You can match your **exact real production API key prefix** (`AGENTWALL_CANARY_PREFIX`). Real customer keys fail the constant-time `HMAC-SHA256` check (**0.000% false positives**).
 - Scans URLs, `Authorization`, `Proxy-Authorization`, `X-API-Key`, `X-Auth-Token`, `Cookie`, and `Referer`.
 - Reusing a verified honeytoken or following your randomized secret `AGENTWALL_LURE_PREFIX` triggers an instant **7-day ban**, an `URGENT` alert, and **automatic banning of the original harvesting IP even after proxy rotation**.
 
-### 2. Multi-Window & Distributed Behavioral Engine
-- **Fast 60s distinct error-path entropy:** `>= 15` distinct `400/401/403/404/405` paths -> 24h ban.
-- **Slow-and-low 10-minute recon window:** `>= 40` distinct error paths in `600s` -> 24h ban (catches agents throttling below 60s limits).
+### 2. Multi-Window, Multi-Stage Kill-Chain & Distributed Behavioral Engine
+- **Multi-stage kill-chain correlator (10-minute window):** Catches careful autonomous agents that stay below every individual rate limit by correlating independent stages from the same IP (`>= 5` distinct error paths + `>= 3` auth failures + `>= 1` exploit probe, OR offensive agent UA + active probe, OR exploit + sensitive canary probe -> 24h ban).
+- **Canary sweep ban:** Probing `>= 4` distinct dead canary paths (`/.env`, `/.git/config`, `/backup.sql`, etc.) within 10 minutes -> 24h ban even if the attacker never reuses a minted token.
+- **Offensive autonomous agent UA intelligence:** Detects unambiguous offensive wire User-Agents (`artex-enrich/`, `norma/`, `nuclei`, `sqlmap`, `ffuf`, `nikto`, etc.) with burst bans on exclusive autonomous probers (and optional 1st-hit blocking via `AGENTWALL_BLOCK_KNOWN_AGENT_UAS=1`), while never flagging normal browsers, `curl`, standard SDKs, or legitimate crawlers.
+- **Multi-host enrichment fan-out:** Probing `>= 12` distinct `Host` targets with recon errors from one IP within 10 minutes -> 12h ban.
+- **Fast 60s & slow-and-low 10-minute error entropy:** `>= 15` distinct `400/401/403/404/405` paths in 60s or `>= 40` in 600s -> 24h ban.
 - **Distributed `/24` & `/48` proxy-pool recon:** `>= 40` distinct error paths across `>= 4` IPs in the same subnet in `60s` -> 6h ban across participating IPs.
 - **Auth bruteforce burst:** `>= 25` `401/403` hits in `60s` -> 6h ban.
-- **Exploit payload & suspicious method scoring:** `../`, `%2e%2e`, `${jndi:`, `union select`, `<script`, `/etc/passwd`, `php://`, `TRACE`/`PROPFIND`/`CONNECT` -> 2 hits -> 24h ban.
+- **URL & header exploit scoring:** Path traversal, SQLi, SSTI (`{{7*7}}`, `__class__.__mro__`), Log4Shell (`${jndi:`), cloud IMDS SSRF (`169.254.169.254`, `metadata.google.internal`), XXE, command injection, and suspicious methods (`TRACE`/`PROPFIND`/`CONNECT`) across both request targets and bounded headers (`User-Agent`, `Referer`, `Origin`, `X-Api-Version`) -> 2 hits -> 24h ban.
+- **Explainable `signals[]` + `policy_version`:** Every ban decision records machine-readable signal attribution in the SHA-256 hash-chained `audit.jsonl` (while external clients still see only a stealth `403 {"error":"forbidden"}`).
 - **Anti-threshold-probing jitter:** Deterministic per-IP/hour HMAC offset (`AGENTWALL_THRESHOLD_JITTER=3`) prevents attackers from mapping exact cutoffs.
 
 ### 3. Mathematically Unsolvable Passive LLM Tarpit (Zero Self-DoS)
@@ -150,6 +155,8 @@ sudo bash cli/agentwall-panic.sh --lockdown --services "cloudflared,caddy" --app
 | `AGENTWALL_HMAC_SECRET` | *(auto-generated)* | 256-bit key signing stealth honeytokens and jitter offsets. |
 | `AGENTWALL_CANARY_PREFIX` | `ak_live_` | Primary stealth honeytoken prefix (set to match your real production key format). |
 | `AGENTWALL_CANARY_SECONDARY_PREFIX` | `sk_live_` | Secondary stealth honeytoken prefix for multi-key decoys. |
+| `AGENTWALL_CANARY_PROFILE` | `all` (`sparse` via installer) | Anti-honeypot-detection decoy profile (`sparse`, `node`, `python`, `go`, `java`, `php`, `ops`, `all`). |
+| `AGENTWALL_BLOCK_KNOWN_AGENT_UAS` | `0` | Set `1` to ban unambiguous offensive scanner/agent UAs on 1st hit (default requires burst or multi-stage corroboration). |
 | `AGENTWALL_LURE_PREFIX` | `/_ops/v2/` | Randomized per-host lure path generated by `install.sh` (never add to `robots.txt`). |
 | `AGENTWALL_LURE_PREFIX_PREVIOUS` | *(empty)* | Previous lure path kept active during zero-downtime rotation until `--finalize-rotation`. |
 | `AGENTWALL_CLIENT_IP_HEADER` | `x-agentwall-client-ip` | Strict single client-IP header trusted from loopback/proxy peers (or `auto` for legacy multi-header fallback). |
@@ -173,6 +180,7 @@ sudo bash cli/agentwall-panic.sh --lockdown --services "cloudflared,caddy" --app
 
 ```bash
 python3 -W error -m unittest discover -s tests -v
+python3 -W error -m agentwall.selftest
 node --test tests/test_node_client.mjs tests/test_cloudflare_worker.mjs
 (cd integrations/go && go test -v ./...)
 bash -n cli/*.sh deploy/*.sh
